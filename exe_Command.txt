@@ -20,18 +20,20 @@
 #   False -> tek dosya exe (her acilista icerigi temp'e acar)
 #
 # FFmpeg'i pakete dahil etmek icin: proje klasorunde "ffmpeg" adinda bir
-# klasor olusturup icine ffmpeg.exe ve ffprobe.exe koyun. Spec bunlari
-# otomatik paketler; uygulama calisirken kendi yanindakini kullanir.
+# klasor olusturup icine ffmpeg.exe ve ffprobe.exe koyun. Spec ONCE bu
+# klasore bakar, yoksa scoop kurulumunu paketler; uygulama calisirken kendi
+# yanindakini kullanir.
 #
 # ------------------------------------------------------------
 # Spec kullanmadan, dogrudan CLI ile (DIKKAT: .spec dosyasinin
-# uzerine yazar ve oradaki ayarlar kaybolur):
+# uzerine yazar ve oradaki ayarlar kaybolur; ayrica Tcl 9 duzeltmesi ve
+# ffmpeg paketleme yalnizca spec'te var - mumkunse derle.bat'i kullanin):
 #
 # Klasor cikti (tasinabilir):
-#   pyinstaller --noconfirm --onedir --windowed --name VidForge --icon "icon.ico" --add-data "icon.ico;." --collect-all customtkinter --collect-all tkinterdnd2 VidForge.py
+#   pyinstaller --noconfirm --onedir --windowed --name VidForge --icon "icon.ico" --add-data "icon.ico;." --add-data "modeller/std.rnnn;modeller" --add-data "modeller/LISANS-rnnoise.txt;modeller" --collect-all customtkinter --collect-all tkinterdnd2 VidForge.py
 #
 # Tek dosya:
-#   pyinstaller --noconfirm --onefile --windowed --icon "icon.ico" --add-data "icon.ico;." --collect-all customtkinter --collect-all tkinterdnd2 VidForge.py
+#   pyinstaller --noconfirm --onefile --windowed --icon "icon.ico" --add-data "icon.ico;." --add-data "modeller/std.rnnn;modeller" --add-data "modeller/LISANS-rnnoise.txt;modeller" --collect-all customtkinter --collect-all tkinterdnd2 VidForge.py
 #
 # ------------------------------------------------------------
 # DERLEDIGINIZ EXE'NIN GUNCEL OLDUGUNU NASIL ANLARSINIZ:

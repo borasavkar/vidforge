@@ -24,8 +24,14 @@ ONEDIR = True
 # NOT: scoop'un "current" klasoru bir junction'dir; FFmpeg'i guncelledigimde
 # pakete giren surum de degisir. Surumu sabitlemek istersen ikilileri sabit bir
 # klasore kopyalayip yolu oraya cevir.
-FFMPEG_DIR = os.path.join(os.environ.get('USERPROFILE', ''),
-                          'scoop', 'apps', 'ffmpeg', 'current', 'bin')
+#
+# ONCELIK: proje klasorundeki "ffmpeg" klasoru (exe_Command.txt bunu anlatir).
+# Orada ffmpeg.exe yoksa scoop kurulumuna bakilir.
+FFMPEG_DIR = os.path.abspath('ffmpeg')
+if not os.path.isfile(os.path.join(FFMPEG_DIR, 'ffmpeg.exe')):
+    FFMPEG_DIR = os.path.join(os.environ.get('USERPROFILE', ''),
+                              'scoop', 'apps', 'ffmpeg', 'current', 'bin')
+print('spec: FFmpeg kaynagi -> %s' % FFMPEG_DIR)
 
 # modeller/: konusma gurultusu temizleme modeli (RNNoise, bkz. RNN_MODEL).
 # Paketlenmezse salter calisir ama temizleme atlanir ve logda uyari cikar.

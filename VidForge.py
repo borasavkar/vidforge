@@ -30,7 +30,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.2.1"
+SURUM = "2.3.0"
 
 
 def surum_metni():
@@ -486,6 +486,15 @@ SES_KOPYALA = "Kopyala (yeniden kodlama yok)"
 # Arayuzde sunulan bitrate adimlari (kbps). Sinirlama bu merdiveni kullanir.
 SES_BITRATE_ADIMLARI = (64, 96, 128, 192, 256, 320)
 
+# libopus'un kabul ettigi kanal dizilimleri (bkz. build_command SES).
+OPUS_KANAL_FILTRESI = "aformat=channel_layouts=7.1|5.1|stereo|mono"
+
+# Cok kanalli (5.1 ve ustu) seste otomatik ses hedefi. Stereo icin 128k
+# yeterli ama ayni bit 6 kanala bolununce kanal basina ~21k kalir; 5.1
+# kaynakta otomatik hedef bu yuzden daha yuksek tutulur.
+SES_COK_KANAL_ESIK = 6
+SES_COK_KANAL_HEDEF = 256
+
 # --- YERLESIM ---
 # Ana pencere genisligi. 900 px'ti; kartlar tek bir acilir kutu icin bile
 # sutunun tamamina yayildigindan ekranda gereksiz yer kapliyordu. Kutular
@@ -534,6 +543,9 @@ DENEME_BOYUTU = "640x360"
 # yuzden varsayilan "quality" birakildi, secim kullanicida.
 AMF_QUALITY_VALUES = ["quality", "balanced", "speed", "high_quality"]
 AMF_CODECS = tuple(AMF_SEKME_ADI)
+
+# 10-bit ALMAYAN donanimsal kodlayicilar (bkz. build_command basi).
+H264_DONANIM_KODEKLERI = ("h264_amf", "h264_nvenc")
 
 # AMF'de B-kare QP'sini AYRI alan kodlayicilar. hevc_amf'te boyle bir secenek
 # YOK; olmayanina vermek "not used for any stream" uyarisi uretir.
@@ -807,6 +819,19 @@ def ses_bitrate_sinirla(secilen, kaynak_kbps):
             "sadece dosyayı büyütür.")
 
 
+def otomatik_ses_hedefi(kaynak_kbps, kanal_sayisi=None):
+    """
+    Kullanici ses kutusuna dokunmadiginda secilecek deger. SAF FONKSIYON.
+
+    Kaynak esigin USTUNDEYSE esige indirilir, degilse kopyalanir (asagisini
+    yeniden kodlamak dosyayi kucultmez, yalnizca kalite kaybettirir). Esik
+    stereo icin 128k; 5.1 ve ustunde 256k (bkz. SES_COK_KANAL_HEDEF).
+    """
+    esik = (SES_COK_KANAL_HEDEF if (kanal_sayisi or 0) >= SES_COK_KANAL_ESIK
+            else 128)
+    return f"{esik}k" if (kaynak_kbps and kaynak_kbps > esik) else SES_KOPYALA
+
+
 # ---------------------------------------------------------------------------
 # KONUSMA GURULTUSU TEMIZLEME (arnndn = RNNoise, yapay sinir agi)
 # ---------------------------------------------------------------------------
@@ -941,6 +966,26 @@ def trim_args(cfg):
     return args
 
 
+def islenecek_sure(toplam, cfg):
+    """
+    Ilerleme yuzdesinin paydasi: kirpma varsa CIKTININ suresi. SAF FONKSIYON.
+
+    ffmpeg'in "time=" degeri cikti zamanidir; kirpilmis bir iste toplam
+    videonun suresine bolunurse 60 dk'dan 1 dk kesilirken cubuk %1.6'da
+    kalip %100'e atliyor, ETA saatler gosteriyordu.
+    """
+    if toplam <= 0:
+        return toplam
+    bas = parse_time(cfg.get("trim_start")) or 0.0
+    son = parse_time(cfg.get("trim_end"))
+    if son and son > bas:
+        bitis = min(son, toplam)
+    else:
+        bitis = toplam
+    sure = bitis - min(bas, toplam)
+    return sure if sure > 0 else toplam
+
+
 def color_filter_of(cfg):
     """Secili renk profiline karsilik gelen eq filtresi (yoksa bos dize)."""
     if cfg["color_preset"] == "Karanlık Video Kurtarma":
@@ -977,11 +1022,15 @@ def tamgpu_hedef_boyut(cfg):
     uzun = SCALE_MAP.get(cfg.get("scale"))
     if uzun is None:
         return None
+    # Kisa kenar CIFTE yuvarlanir (collect_config'teki cift() ile ayni kural):
+    # AMF tek sayili kareyi "SubmitInput() failed with error 29" ile reddeder.
+    def cift(x):
+        return max(2, round(x / 2) * 2)
     kw, kh = cfg.get("cikti_boyutu") or (0, 0)
     if kw and kh:
-        return (uzun, max(2, round(uzun * kh / kw))) if kw >= kh else \
-               (max(2, round(uzun * kw / kh)), uzun)
-    return (uzun, round(uzun * 9 / 16))
+        return (uzun, cift(uzun * kh / kw)) if kw >= kh else \
+               (cift(uzun * kw / kh), uzun)
+    return (uzun, cift(uzun * 9 / 16))
 
 
 def build_filters(cfg, probes):
@@ -1008,11 +1057,26 @@ def build_filters(cfg, probes):
         if cfg["scale"] != "Orijinal" and hedef is None:
             notes.append(f"⚠️ Bilinmeyen çözünürlük: {cfg['scale']}, Orijinal kullanılıyor.")
 
+        # Hedef kaynakla AYNI boyuttaysa olceklemenin hicbir faydasi yok;
+        # sr_amf'te kilitlenme raporu da var. Filtre hic eklenmez.
+        kaynak = tuple(cfg.get("kaynak_boyutu") or ())
+        if hedef and kaynak and tuple(hedef) == kaynak:
+            hedef = None
+
         # HQ buyutme (sr_amf) YALNIZ calisir: baska bir AMF filtresiyle
         # birlesince coküyor, ucu bir arada ise kilitleniyor (bkz.
         # AMF_SR_YALNIZ_CALISIR olcumu). Arayuz de bu iki salteri kapatir;
         # buradaki kontrol kuyruga eski ayarlarla giren isler icin.
-        hq = bool(cfg.get("amf_sr")) and hedef is not None
+        #
+        # sr_amf YALNIZCA BUYUTUR. Olculdu (ffmpeg 9.1): 1080p -> 720p
+        # "AMF HQ scaler should be used for upscaling only" deyip isi hic
+        # baslatmiyor. Kucultmede (ya da kaynak boyutu bilinmiyorsa) normal
+        # vpp_amf olceklemesine dusulur.
+        hq = (bool(cfg.get("amf_sr")) and hedef is not None and len(kaynak) == 2
+              and hedef[0] > kaynak[0] and hedef[1] > kaynak[1])
+        if cfg.get("amf_sr") and hedef is not None and not hq:
+            notes.append("ℹ️ HQ büyütme yalnızca BÜYÜTMEDE çalışır; bu iş "
+                         "küçültme olduğu için normal GPU ölçeklemesi kullanıldı.")
         if hq:
             sr = f"sr_amf=w={hedef[0]}:h={hedef[1]}:algorithm={cfg.get('amf_sr_algo', AMF_SR_VARSAYILAN_ALGO)}"
             keskinlik = cfg.get("amf_sr_sharpness")
@@ -1135,13 +1199,22 @@ def build_preview_command(cfg, probes, cikti_png, zaman=None):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if cfg.get("hwaccel"):
         cmd.extend(["-hwaccel", cfg["hwaccel"]])
-    if probes.get("cuda_frames"):
+    if cfg.get("tam_gpu"):
+        # Kodlamadaki AMF zinciriyle ayni: kare AMF yuzeyinde kalir.
+        cmd.extend(["-hwaccel_output_format", "amf", "-extra_hw_frames", AMF_EXTRA_HW_FRAMES])
+    elif probes.get("cuda_frames"):
         cmd.extend(["-hwaccel_output_format", "cuda"])
     bas = parse_time(cfg.get("trim_start")) or 0.0
     cmd.extend(["-ss", f"{(zaman if zaman is not None else bas):.3f}", "-i", cfg["input_file"]])
 
     vf, _ = build_filters(cfg, probes)
-    if probes.get("cuda_frames"):
+    if cfg.get("tam_gpu"):
+        # PNG kodlayicisi AMF yuzeyini alamaz ("Function not implemented");
+        # olculdu: "-hwaccel amf" tek basina da AMF karesi uretiyor, yani
+        # olcekleme olmasa bile onizleme hep cokuyordu. Kare sona indirilir
+        # (8-bit nv12, 10-bit p010le; ikisi de olculdu).
+        vf = vf + ["hwdownload", f"format={cuda_download_format(probes.get('pix_fmt', ''))}"]
+    elif probes.get("cuda_frames"):
         # PNG kodlayicisi sistem bellegi ister.
         if vf and vf[-1] == "hwupload_cuda":
             # Renk filtresi zinciri kareyi zaten RAM'e indirmisti; sirf VRAM'e
@@ -1175,6 +1248,18 @@ def build_command(cfg, probes):
         return build_remux_command(cfg, probes)
 
     notes = []
+    if cfg.get("tamgpu_yedek_notu"):
+        notes.append(cfg["tamgpu_yedek_notu"])
+    # Donanimsal H.264 kodlayicilarinin HICBIRI 10-bit almaz: h264_amf
+    # "10-bit input video is not supported", h264_nvenc "10 bit encode not
+    # supported" deyip isi baslatmiyor. 10-bit istense de 8-bit'e indirilir;
+    # build_filters da bu cfg'yi gordugu icin SAF CUDA'da kareyi GPU'da nv12'ye
+    # dusuren filtre (scale_cuda=format=nv12) devreye girer.
+    if cfg.get("codec_v") in H264_DONANIM_KODEKLERI and cfg.get("ten_bit"):
+        cfg = dict(cfg, ten_bit=False)
+        notes.append("ℹ️ Donanımsal H.264 kodlayıcıları 10-bit desteklemiyor; "
+                     "8-bit olarak kodlanıyor. 10-bit için AV1 veya H.265 "
+                     "kullanın.")
     cuda_frames = probes.get("cuda_frames", False)
     is_pure_cuda = cfg["is_pure_cuda"]
     is_vp9 = cfg["is_vp9"]
@@ -1233,10 +1318,15 @@ def build_command(cfg, probes):
     if container == "mkv" and not sub_file:
         sub_codecs = probes.get("sub_codecs") or []
         if sub_codecs:
-            # mov_text (MP4 kaynaklardan gelir) matroska'ya kopyalanamaz -> srt'ye cevir
-            s_codec = "srt" if "mov_text" in sub_codecs else "copy"
-            cmd.extend(["-map", "0:s?", "-c:s", s_codec, "-map", "0:t?"])
-            notes.append(f"💬 {len(sub_codecs)} altyazı izi korunuyor ({', '.join(sub_codecs)} -> {s_codec})")
+            # IZ IZ eslenir (Sadece-altyazi modundaki gomulu_sub_codec kurali):
+            # toplu "-c:s srt" kaynakta mov_text YANINDA resim altyazi
+            # (PGS/VobSub) da varsa isi komple durduruyordu - resim metne
+            # cevrilemez. mov_text -> srt, gerisi oldugu gibi kopyalanir.
+            for i, kaynak_codec in enumerate(sub_codecs):
+                cmd.extend(["-map", f"0:s:{i}",
+                            f"-c:s:{i}", gomulu_sub_codec(kaynak_codec, "mkv")])
+            cmd.extend(["-map", "0:t?"])
+            notes.append(f"💬 {len(sub_codecs)} altyazı izi korunuyor ({', '.join(sub_codecs)})")
 
     # ---------- VIDEO KODLAYICI ----------
     cmd.extend(["-c:v", codec_v, "-b:v", "0"])
@@ -1284,6 +1374,10 @@ def build_command(cfg, probes):
         cmd.extend(["-temporal-aq", "1" if cfg["use_temporal_aq"] else "0"])
 
     elif codec_v in AMF_CODECS:
+        # hevc_nvenc dalindakiyle ayni sebep: etiket verilmezse MP4'e "hev1"
+        # yazilir ve Apple cihazlari / tarayicilar dosyayi acmaz.
+        if codec_v == "hevc_amf" and container == "mp4":
+            cmd.extend(["-tag:v", "hvc1"])
         # AMD (AMF) NVENC'ten TAMAMEN farkli bir kalite modeli kullanir:
         #   NVENC: -rc vbr + -cq:v (tek kadran) + -preset p1..p7
         #   AMF  : -rc cqp + ayri -qp_i/-qp_p (0-51) + -quality
@@ -1362,10 +1456,6 @@ def build_command(cfg, probes):
         else:
             cmd.extend(["-pix_fmt", "p010le" if amf_10bit else "nv12"])
         notes.append("🔴 AMD (AMF) kodlayıcısı kullanılıyor.")
-        if ten_bit and codec_v == "h264_amf":
-            notes.append("ℹ️ AMD H.264 kodlayıcısı 10-bit desteklemiyor; "
-                         "8-bit olarak kodlanıyor. 10-bit için AV1 veya "
-                         "H.265 sekmesini kullanın.")
 
     # Level bilgisi loga yazilir: uyumluluk sorunu yasandiginda kullanicinin
     # sebebi gorebilmesi icin (level CQ'dan bagimsiz olarak bitstream'e girer).
@@ -1389,6 +1479,7 @@ def build_command(cfg, probes):
     # Gurultu temizleme sesi DEGISTIRIR; kopyalanan ses filtrelenemez. Model
     # bulunamazsa is bozulmasin diye temizleme atlanir ve kullaniciya soylenir.
     ses_temizle = bool(cfg.get("ses_temizle"))
+    ses_kopyalaniyor = False
     rnn_model = cfg.get("rnn_model") if ses_temizle else None
     if ses_temizle and not rnn_model:
         ses_temizle = False
@@ -1405,6 +1496,7 @@ def build_command(cfg, probes):
     elif cfg["copy_audio"]:
         if probes.get("audio_copy_ok"):
             cmd.extend(["-c:a", "copy"])
+            ses_kopyalaniyor = True
             notes.append("🎵 Ses yeniden kodlanmadan kopyalanıyor (kalite kaybı yok).")
         else:
             # WebM yalnizca opus/vorbis kabul eder; boyle durumlarda isi
@@ -1423,10 +1515,21 @@ def build_command(cfg, probes):
         cmd.extend(["-c:a", codec_a, "-b:a", a_bitrate])
         if ses_notu:
             notes.append(ses_notu)
+    ses_filtreleri = []
     if ses_temizle:
-        cmd.extend(["-af", f"arnndn=m={escape_filter_path(rnn_model)}"])
+        ses_filtreleri.append(f"arnndn=m={escape_filter_path(rnn_model)}")
         notes.append("🎙️ Konuşma gürültüsü temizleniyor (RNNoise). Müzikli "
                      "videolarda müziği bozabilir.")
+    if codec_a == "libopus" and not ses_kopyalaniyor:
+        # libopus "5.1(side)" dizilimini (Blu-ray/AC3/DTS'te yaygin) kabul
+        # etmiyor: "Invalid channel layout 5.1(side) for specified mapping
+        # family -1" deyip isi durduruyor (olculdu, ffmpeg 9.1). Bu filtre
+        # yalnizca dizilimi opus'un bildigi karsiligina cevirir. Olculdu:
+        # stereo, mono, 5.1 ve 7.1'de cikti filtresiz haliyle BIREBIR ayni
+        # (cozulmus sesin md5'i), 5.1(side)'da ise is artik cokmuyor.
+        ses_filtreleri.append(OPUS_KANAL_FILTRESI)
+    if ses_filtreleri:
+        cmd.extend(["-af", ",".join(ses_filtreleri)])
 
     # RENK ETIKETI - IKINCI KATMAN. Asil is setparams filtresinde yapiliyor
     # (bkz. build_filters). Filtre zinciri herhangi bir yolda atlanirsa cikti
@@ -1769,6 +1872,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         self.delete_requested = False
         self.current_output_file = None
         self._encode_start_time = None
+        self._duraklatma_basi = None
         self._ffmpeg_tail = deque(maxlen=50)
 
         # --- KUYRUK VE KALICI AYARLAR ---
@@ -2111,6 +2215,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             self.log(f"Video Sürüklendi: {os.path.basename(video)}")
         if sub:
             self.sub_path.set(sub)
+            # Dugme secili dosyayi kendi uzerinde gosterir; guncellenmezse
+            # gri "Altyazi Ekle" kalir ve temizleme (✕) dugmesi hic cikmaz.
+            self._refresh_sub_button()
             self.log(f"Altyazı Sürüklendi: {os.path.basename(sub)}")
         if not video and not sub and paths:
             self.log(f"⚠️ Desteklenmeyen dosya türü: {os.path.basename(paths[0])}")
@@ -2130,11 +2237,16 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             if self.is_paused:
                 p.resume()
                 self.is_paused = False
+                # Beklenen sure ETA'ya islenmesin: baslangic o kadar ileri alinir.
+                if self._encode_start_time and self._duraklatma_basi:
+                    self._encode_start_time += time.time() - self._duraklatma_basi
+                self._duraklatma_basi = None
                 self.btn_pause.configure(text="⏸️ Pause", fg_color="#1f538d")
                 self.log("▶️ İŞLEM DEVAM ETTİRİLİYOR...")
             else:
                 p.suspend()
                 self.is_paused = True
+                self._duraklatma_basi = time.time()
                 self.btn_pause.configure(text="▶️ Devam", fg_color="#2fa572")
                 self.log("⏸️ İŞLEM DONDURULDU! (Ekran kartı beklemede...)")
         except Exception as e:
@@ -2198,8 +2310,18 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 self._force_kill(p)
 
     def on_closing(self):
+        calisiyor = (self.current_process is not None
+                     and self.current_process.poll() is None)
+        # Yanlislikla carpiya basmak saatlerdir suren bir kodlamayi sorgusuz
+        # oldurmesin.
+        if calisiyor and not messagebox.askyesno(
+                "Dönüştürme Sürüyor",
+                "Bir dönüştürme hâlâ devam ediyor.\n\n"
+                "Programı kapatırsanız işlem durdurulur ve yarım kalan dosya "
+                "kullanılamaz. Yine de kapatılsın mı?"):
+            return
         self.save_settings()
-        if self.current_process is not None and self.current_process.poll() is None:
+        if calisiyor:
             try:
                 self.current_process.kill()
             except Exception:
@@ -2210,7 +2332,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         try:
             base_path = sys._MEIPASS
         except Exception:
-            base_path = os.path.abspath(".")
+            # Calisma dizini degil, BETIGIN klasoru: uygulama baska bir
+            # klasorden baslatilinca simge bulunamiyordu.
+            base_path = os.path.dirname(os.path.abspath(__file__))
         return os.path.join(base_path, relative_path)
 
     def create_card(self, parent, title, **kwargs):
@@ -2305,7 +2429,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
     # sigacak sekilde kisaltildi; iki satira tasarsa kazanc kaybolur.
     SALTER_SUTUN = 3
 
-    def _create_toggles_card(self, parent, tab_vars, title, bwdif_text, cuda=False):
+    def _create_toggles_card(self, parent, tab_vars, title, bwdif_text, cuda=False,
+                             on_bit=True):
         """
         Kontrol salterleri karti. Sekmenin ALTINDA tam genislikte, salterler
         yan yana yerlestirilir; dikey olarak sag sutunda dizildiginde tek basina
@@ -2326,9 +2451,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
              "Dosya küçülür, sarma kabalaşır."),
             ("Kaynaktan büyütme yapma", tab_vars["no_upscale"],
              "Büyütme yapmaz, biti boşa harcamaz."),
-            ("10-bit kodla (main10)", tab_vars["ten_bit"],
-             "Bantlanmayı azaltır; kapalıysa uyum artar."),
         ]
+        # H.264 donanim kodlayicilari 10-bit almaz (bkz. build_command);
+        # orada salter acik gorunup hicbir sey yapmamali degil, hic olmamali.
+        if on_bit:
+            ogeler.append(("10-bit kodla (main10)", tab_vars["ten_bit"],
+                           "Bantlanmayı azaltır; kapalıysa uyum artar."))
 
         kafes = ctk.CTkFrame(card, fg_color="transparent")
         kafes.pack(fill="x", padx=10, pady=(0, 10))
@@ -2469,7 +2597,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
     def _ses_varsayilanini_tazele(self):
         """
         Kaynagin sesi 128 kbps'nin USTUNDEYSE ses varsayilanini 128k yapar,
-        degilse "Kopyala"da birakir.
+        degilse "Kopyala"da birakir. 5.1 ve ustu seste esik 256k'dir (bkz.
+        otomatik_ses_hedefi).
 
         Neden: 128k'nin ustundeki sesi oldugu gibi tasimak dosyayi buyutuyor;
         128k'ya inmek kulakla ayirt edilmeyen bir fark karsiliginda ciddi yer
@@ -2480,7 +2609,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         anlasiliyor; CQ kadranindaki mantigin aynisi).
         """
         kbps = self._kaynak_ses_bitrate()
-        hedef = "128k" if (kbps and kbps > 128) else SES_KOPYALA
+        kanal = self.get_audio_channels(self.video_path.get()) if kbps else None
+        hedef = otomatik_ses_hedefi(kbps, kanal)
         for tab_vars in self.tabs.values():
             var = tab_vars.get("audio_bitrate")
             if var is None or not hasattr(var, "get"):
@@ -2670,13 +2800,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         def on_scale_change(choice):
             self._auto_set_cq(codec_name, choice, tab_vars, slider_cq, lbl_cq_title, lbl_cq_status)
 
-        if is_av1:
-            card_format = self.create_card(col_left, "📦 Format Konteyner")
-            card_format.pack(fill="x", pady=(0, 10))
-            ReadOnlyComboBox(card_format, variable=tab_vars["container"], values=["mkv", "mp4"]).pack(anchor="w", padx=15, pady=(0, 5))
-            ctk.CTkLabel(card_format, text="* MKV: libopus | MP4: aac", font=("Arial", 10, "italic"), text_color="gray").pack(anchor="w", padx=15, pady=(0, 10))
+        # Konteyner secimi HER NVENC sekmesinde: eskiden yalnizca AV1'de vardi
+        # ve H.265/H.264 MP4'e kilitliydi - MKV alinamiyor, gomulu altyazilar
+        # uyarisiz dusuyordu. Varsayilan yine MP4 (bkz. _nvenc_tab_vars).
+        card_format = self.create_card(col_left, "📦 Format Konteyner")
+        card_format.pack(fill="x", pady=(0, 10))
+        ReadOnlyComboBox(card_format, variable=tab_vars["container"], values=["mkv", "mp4"]).pack(anchor="w", padx=15, pady=(0, 5))
+        ctk.CTkLabel(card_format, text="* MKV: libopus | MP4: aac", font=("Arial", 10, "italic"), text_color="gray").pack(anchor="w", padx=15, pady=(0, 10))
 
-        self._create_audio_card(col_left, tab_vars, pady=(0 if is_av1 else 10, 10))
+        self._create_audio_card(col_left, tab_vars, pady=(0, 10))
         lbl_cq_title, lbl_cq_status, slider_cq = self._create_nvenc_card(
             col_left, tab_vars, "⚙️ Nvenc Motoru", on_cq_change)
 
@@ -2697,7 +2829,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # Salterler sekmenin ALTINDA, iki sutuna yayilarak: sag sutunda dikey
         # dizildiginde sekme yuksekligini tek basina belirliyordu.
         kart_salter = self._create_toggles_card(main_grid, tab_vars, "🛠️ Kontrol Şalterleri",
-                                                "Taraklanmayı Gider (bwdif)")
+                                                "Taraklanmayı Gider (bwdif)",
+                                                on_bit=codec_name not in H264_DONANIM_KODEKLERI)
         kart_salter.grid(row=1, column=0, columnspan=2, sticky="ew", padx=5, pady=(10, 0))
 
     # =======================================================
@@ -2812,9 +2945,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
              "Tarak izlerini giderir (CPU'da çalışır)."),
             ("Kaynaktan büyütme yapma", tab_vars["no_upscale"],
              "Büyütme yapmaz, biti boşa harcamaz."),
-            ("10-bit kodla (Main 10)", tab_vars["ten_bit"],
-             "Bantlanmayı azaltır; kapalıysa uyum artar."),
         ]
+        if codec_name not in H264_DONANIM_KODEKLERI:
+            salterler.append(("10-bit kodla (Main 10)", tab_vars["ten_bit"],
+                              "Bantlanmayı azaltır; kapalıysa uyum artar."))
         if is_av1:
             # H.264'te B-kare hep acik (bedeli yok), AV1'de kullaniciya
             # birakildi: olculdu, hizi 9.5x'ten 4.3x'e dusuruyor.
@@ -3509,6 +3643,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     "cuda_frames": (self.can_use_cuda_frames(cfg["input_file"])
                                     if cfg["is_pure_cuda"] else False),
                     "pix_fmt": self.get_video_pix_fmt(cfg["input_file"]),
+                    # Kodlamadaki BT.709 damgasi onizlemede de olmali; yoksa
+                    # "onizleme = cikti" sozu etiketsiz kaynaklarda bozulur.
+                    "renk_etiketsiz": not self.renk_etiketi_var_mi(cfg["input_file"]),
                 }
                 # Kirpma yoksa videonun ortasindan bir kare al: ilk kare cogu
                 # zaman siyah acilis olur ve renk ayarini degerlendirmeye yaramaz.
@@ -3591,6 +3728,11 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         tamam, yol = self.apply_ffmpeg_dir(klasor)
         if tamam:
             self.log(f"✅ FFmpeg ayarlandı: {yol}")
+            # Acilista FFmpeg yoksa donanim taramasi atlanmisti: hem NVIDIA
+            # hem AMD sekmeleri acik kaliyordu. Tarama bir kez yapilir;
+            # sekmeler zaten ayiklandiysa tekrar edilmez.
+            if not self.donanim:
+                self.donanimi_uygula()
             messagebox.showinfo("FFmpeg Hazır", f"FFmpeg başarıyla ayarlandı:\n{yol}")
             self.save_settings()
         else:
@@ -3731,8 +3873,11 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         try:
             last_line = self.txt_log.get("end-2c linestart", "end-1c").strip()
             if message.startswith("frame=") and last_line.startswith("frame="):
-                self.txt_log.delete("end-2c linestart", "end")
-                self.txt_log.insert(tk.END, "\n" + message)
+                # Onceki ilerleme satiri SATIR SONUYLA birlikte silinir, yenisi
+                # satir sonuyla eklenir. Eskiden "\n" basa konuyordu ve sona
+                # konmuyordu: sonraki satir ("====" ayiraci) bu satira yapisiyordu.
+                self.txt_log.delete("end-2c linestart", "end-1c")
+                self.txt_log.insert(tk.END, message + "\n")
             else:
                 self.txt_log.insert(tk.END, message + "\n")
         except Exception:
@@ -3754,34 +3899,73 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # Sozluk konumsal gecirilirse require_redraw'a dusare ve metin hic uygulanmaz.
         self.after(0, lambda: self.lbl_eta.configure(text=text))
 
-    def get_subtitle_codecs(self, filepath):
-        """Kaynaktaki altyazi izlerinin codec adlarini dondurur (yoksa bos liste)."""
+    # -------------------------------------------------------
+    # KAYNAK BILGISI: dosya basina TEK ffprobe + onbellek
+    # -------------------------------------------------------
+    # Eskiden her bilgi (cozunurluk, kodek, piksel formati, renk etiketi, ses
+    # bitrate'i, sure, altyazi izleri) icin AYRI bir ffprobe sureci
+    # calisiyordu: tek dosyada 8-10 surec, 100 videoluk klasorde ana
+    # thread'de yuzlerce surec ve donan pencere. Simdi tek "-show_streams
+    # -show_format" cagrisi yapilir ve sonuc (yol, boyut, degisim zamani,
+    # ffprobe yolu) anahtariyla saklanir; dosya degisirse kendiliginden
+    # yeniden okunur.
+    _PROBE_ONBELLEK_SINIRI = 512
+
+    def _probe_bilgi(self, filepath):
+        """
+        ffprobe'un JSON ciktisi (dict). Hicbir akis okunamadiysa {} doner;
+        ffprobe HIC calistirilamadiysa None (cagiranlar bu iki durumu ayri
+        yorumlar - bkz. renk_etiketi_var_mi).
+        """
         try:
-            cmd = [FFPROBE_BIN, '-v', 'error', '-select_streams', 's',
-                   '-show_entries', 'stream=codec_name',
-                   '-of', 'default=noprint_wrappers=1:nokey=1', filepath]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            st = os.stat(filepath)
+            anahtar = (os.path.abspath(filepath), st.st_size, st.st_mtime_ns, FFPROBE_BIN)
+        except OSError:
+            return {}
+        if not hasattr(self, "_probe_onbellek"):
+            self._probe_onbellek = {}
+            self._probe_kilit = threading.Lock()
+        with self._probe_kilit:
+            if anahtar in self._probe_onbellek:
+                return self._probe_onbellek[anahtar]
+        # stderr AYRI tutulur: cozucu uyarilari stdout'a karisirsa JSON bozulur.
+        try:
+            sonuc = subprocess.run(
+                [FFPROBE_BIN, "-v", "error", "-of", "json",
+                 "-show_format", "-show_streams", filepath],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                encoding="utf-8", errors="replace", timeout=60,
                 creationflags=PENCERESIZ
             )
-            return [s.strip() for s in result.stdout.splitlines() if s.strip()]
         except Exception:
-            return []
+            return None
+        try:
+            bilgi = json.loads(sonuc.stdout or "{}")
+        except ValueError:
+            bilgi = {}
+        with self._probe_kilit:
+            if len(self._probe_onbellek) >= self._PROBE_ONBELLEK_SINIRI:
+                self._probe_onbellek.clear()
+            self._probe_onbellek[anahtar] = bilgi
+        return bilgi
+
+    def _akislar(self, filepath, tur):
+        """Verilen turdeki ('video', 'audio', 'subtitle') akislar, dosya sirasiyla."""
+        bilgi = self._probe_bilgi(filepath) or {}
+        return [s for s in bilgi.get("streams", []) if s.get("codec_type") == tur]
+
+    def _ilk_akis(self, filepath, tur):
+        akislar = self._akislar(filepath, tur)
+        return akislar[0] if akislar else {}
+
+    def get_subtitle_codecs(self, filepath):
+        """Kaynaktaki altyazi izlerinin codec adlarini dondurur (yoksa bos liste)."""
+        return [s["codec_name"] for s in self._akislar(filepath, "subtitle")
+                if s.get("codec_name")]
 
     def get_video_codec(self, filepath):
         """Kaynak videonun codec adini dondurur (bulunamazsa '')."""
-        try:
-            cmd = [FFPROBE_BIN, '-v', 'error', '-select_streams', 'v:0',
-                   '-show_entries', 'stream=codec_name',
-                   '-of', 'default=noprint_wrappers=1:nokey=1', filepath]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                creationflags=PENCERESIZ
-            )
-            vals = [s.strip() for s in result.stdout.splitlines() if s.strip()]
-            return vals[0] if vals else ""
-        except Exception:
-            return ""
+        return self._ilk_akis(filepath, "video").get("codec_name", "")
 
     def renk_etiketi_var_mi(self, filepath):
         """
@@ -3791,64 +3975,42 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         kaynak 10-bit'e cevrilince cikti BT.2020 + SMPTE2084 (HDR) damgasi
         aliyor ve goruntu kirmiziya caliyor. Bkz. build_filters.
         """
-        try:
-            cmd = [FFPROBE_BIN, '-v', 'error', '-select_streams', 'v:0',
-                   '-show_entries',
-                   'stream=color_primaries,color_transfer,color_space',
-                   '-of', 'default=noprint_wrappers=1:nokey=1', filepath]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                creationflags=PENCERESIZ
-            )
-            degerler = [s.strip().lower() for s in result.stdout.splitlines() if s.strip()]
-            if not degerler:
-                return False
-            bilinmeyen = ("unknown", "n/a", "unspecified", "reserved", "")
-            # GERCEKTEN HDR olan kaynaga DOKUNULMAZ: bt709 damgasi basmak
-            # onlarin rengini bozardi.
-            if any(d in ("bt2020", "bt2020nc", "bt2020c", "smpte2084", "arib-std-b67")
-                   for d in degerler):
-                return True
-            # SDR tarafinda TEK BIR alanin bile eksik olmasi yeterli sebep:
-            # olculdu, primaries/transfer bos olan bir kaynak 10-bit'e
-            # cevrilince cikti "bt2020 + smpte2084" (sahte HDR) damgasi aliyor
-            # ve goruntu kirmiziya caliyor. Eskiden "herhangi biri doluysa
-            # etiketli say" deniyordu; yalnizca colorspace'i dolu olan
-            # dosyalar bu yuzden korumasiz kaliyordu.
-            return not any(d in bilinmeyen for d in degerler)
-        except Exception:
+        bilgi = self._probe_bilgi(filepath)
+        if bilgi is None:
             # Okunamadiysa etiket VAR say: gereksiz yere damgalamak, dogru
             # etiketli bir HDR kaynagi BT.709'a cevirmekten daha risklidir.
             return True
+        v = self._ilk_akis(filepath, "video")
+        if not v:
+            return False
+        # JSON ciktisi bilinmeyen alani HIC yazmaz; eski metin ciktisindaki
+        # "unknown" ile ayni anlama gelsin diye eksik alan "unknown" sayilir.
+        degerler = [str(v.get(k, "unknown")).strip().lower()
+                    for k in ("color_primaries", "color_transfer", "color_space")]
+        bilinmeyen = ("unknown", "n/a", "unspecified", "reserved", "")
+        # GERCEKTEN HDR olan kaynaga DOKUNULMAZ: bt709 damgasi basmak
+        # onlarin rengini bozardi.
+        if any(d in ("bt2020", "bt2020nc", "bt2020c", "smpte2084", "arib-std-b67")
+               for d in degerler):
+            return True
+        # SDR tarafinda TEK BIR alanin bile eksik olmasi yeterli sebep:
+        # olculdu, primaries/transfer bos olan bir kaynak 10-bit'e
+        # cevrilince cikti "bt2020 + smpte2084" (sahte HDR) damgasi aliyor
+        # ve goruntu kirmiziya caliyor. Eskiden "herhangi biri doluysa
+        # etiketli say" deniyordu; yalnizca colorspace'i dolu olan
+        # dosyalar bu yuzden korumasiz kaliyordu.
+        return not any(d in bilinmeyen for d in degerler)
 
     def get_video_pix_fmt(self, filepath):
         """Kaynak videonun piksel formatini dondurur (bulunamazsa '')."""
-        try:
-            cmd = [FFPROBE_BIN, '-v', 'error', '-select_streams', 'v:0',
-                   '-show_entries', 'stream=pix_fmt',
-                   '-of', 'default=noprint_wrappers=1:nokey=1', filepath]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                creationflags=PENCERESIZ
-            )
-            vals = [s.strip() for s in result.stdout.splitlines() if s.strip()]
-            return vals[0] if vals else ""
-        except Exception:
-            return ""
+        return self._ilk_akis(filepath, "video").get("pix_fmt", "")
 
     def get_video_resolution(self, filepath):
         """Kaynak videonun (genislik, yukseklik) degerini dondurur; okunamazsa (0, 0)."""
+        v = self._ilk_akis(filepath, "video")
         try:
-            cmd = [FFPROBE_BIN, '-v', 'error', '-select_streams', 'v:0',
-                   '-show_entries', 'stream=width,height',
-                   '-of', 'default=noprint_wrappers=1:nokey=1', filepath]
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                creationflags=PENCERESIZ
-            )
-            vals = [s.strip() for s in result.stdout.splitlines() if s.strip()]
-            return (int(vals[0]), int(vals[1])) if len(vals) >= 2 else (0, 0)
-        except Exception:
+            return (int(v["width"]), int(v["height"]))
+        except (KeyError, TypeError, ValueError):
             return (0, 0)
 
     def get_audio_bitrate(self, filepath):
@@ -3858,17 +4020,14 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         None YAYGIN ve normaldir: MKV gibi konteynerlerde akis basina bitrate
         yazmayabilir. O durumda sinirlama yapilmaz (bkz. ses_bitrate_sinirla).
         """
+        ham = str(self._ilk_akis(filepath, "audio").get("bit_rate", ""))
+        return round(int(ham) / 1000) if ham.isdigit() else None
+
+    def get_audio_channels(self, filepath):
+        """Ilk ses akisinin kanal sayisi; ses yoksa ya da okunamazsa None."""
         try:
-            sonuc = subprocess.run(
-                [FFPROBE_BIN, "-v", "error", "-select_streams", "a:0",
-                 "-show_entries", "stream=bit_rate",
-                 "-of", "default=noprint_wrappers=1:nokey=1", filepath],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30,
-                creationflags=PENCERESIZ
-            )
-            ham = (sonuc.stdout or "").strip().splitlines()
-            return round(int(ham[0]) / 1000) if ham and ham[0].isdigit() else None
-        except Exception:
+            return int(self._ilk_akis(filepath, "audio").get("channels"))
+        except (TypeError, ValueError):
             return None
 
     def can_copy_audio(self, filepath, container):
@@ -3876,13 +4035,21 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         Kaynak sesin hedef konteynere KOPYALANABILDIGINI dener (0.5 sn deneme muxu).
         Uyumluluk tablosu ezberlemek yerine olcuyoruz; ornegin WebM yalnizca
         opus/vorbis kabul ederken MKV ve MP4 test ettigim her codec'i aldi.
+
+        TUM ses izleri denenir: asil komut "-map 0:a?" ile hepsini kopyaliyor.
+        Yalnizca ilkini denemek, ikinci iz uyumsuzsa (MP4'te DTS/PCM gibi)
+        testi gecip asil isi cokertiyordu. Hic ses izi yoksa kopyalanacak bir
+        sey de yoktur: True doner (eskiden yaniltici bir "yeniden
+        kodlanacak" uyarisi cikiyordu).
         """
-        tmp = os.path.join(
-            os.environ.get("TEMP", os.path.dirname(filepath)),
-            "_vidforge_actest." + container
-        )
+        if not self._akislar(filepath, "audio"):
+            return True
+        # Sabit bir dosya adi yerine benzersiz gecici dosya: iki is ayni anda
+        # (ya da iki pencere) ayni dosyaya yazip birbirinin testini bozmasin.
+        fd, tmp = tempfile.mkstemp(prefix="vidforge_ses_", suffix="." + container)
+        os.close(fd)
         cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-i", filepath,
-               "-map", "0:a:0", "-c:a", "copy", "-t", "0.5", "-y", tmp]
+               "-map", "0:a", "-c:a", "copy", "-t", "0.5", "-y", tmp]
         try:
             result = subprocess.run(
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
@@ -3927,45 +4094,33 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         """
         Video suresini saniye cinsinden dondurur (bulunamazsa 0.0).
 
-        stderr AYRI tutulur: ffprobe'un cozucu uyarilari ("error while decoding"
-        gibi, -v error seviyesinde cikar) stdout'a karisirsa float() patlar ve
-        gayet donusturulebilir bir dosyada ilerleme cubugu bastan sona 0'da kalir.
-        Erken kareleri hasarli dosyalarda bu birebir yasaniyordu.
+        Bilgi _probe_bilgi'den gelir; orada stderr AYRI tutulur: ffprobe'un
+        cozucu uyarilari stdout'a karisirsa ayristirma bozulur ve gayet
+        donusturulebilir bir dosyada ilerleme cubugu 0'da kalirdi (erken
+        kareleri hasarli dosyalarda birebir yasandi).
         """
-        def _probe(entries, select=None):
-            cmd = [FFPROBE_BIN, '-v', 'error']
-            if select:
-                cmd += ['-select_streams', select]
-            cmd += ['-show_entries', entries,
-                    '-of', 'default=noprint_wrappers=1:nokey=1', filepath]
-            try:
-                result = subprocess.run(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                    creationflags=PENCERESIZ
-                )
-                return [s.strip() for s in result.stdout.splitlines() if s.strip()]
-            except Exception:
-                return []
+        bilgi = self._probe_bilgi(filepath) or {}
+        v = self._ilk_akis(filepath, "video")
 
         # 1) konteyner suresi, 2) video akisinin suresi
-        for entries, select in (('format=duration', None), ('stream=duration', 'v:0')):
-            for val in _probe(entries, select):
-                try:
-                    d = float(val)
-                    if d > 0:
-                        return d
-                except ValueError:
-                    continue
+        for val in (bilgi.get("format", {}).get("duration"), v.get("duration")):
+            try:
+                d = float(val)
+                if d > 0:
+                    return d
+            except (TypeError, ValueError):
+                continue
 
         # 3) matroska/webm sureyi akis etiketinde tutar: 00:00:05.000000000
-        for val in _probe('stream_tags=DURATION', 'v:0'):
+        val = (v.get("tags") or {}).get("DURATION")
+        if val:
             try:
                 h, m, s = val.split(':')
                 d = float(h) * 3600 + float(m) * 60 + float(s)
                 if d > 0:
                     return d
             except Exception:
-                continue
+                pass
 
         return 0.0
 
@@ -4274,6 +4429,18 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             # d3d11va -hwaccel_output_format amf" birlesimi cokuyor.
             cfg["hwaccel"] = "amf"
             cfg["tam_gpu"] = True
+            # AMF cozucusu 10-bit kaynagi 10-bit yuzey olarak verir ve
+            # h264_amf onu ALMAZ ("10-bit input video is not supported";
+            # olculdu). Bu birlesimde is, normal AMD sekmelerinin kullandigi
+            # ve olculerek dogrulanmis yola duser: d3d11va cozme + nv12.
+            if (codec_v == "h264_amf" and cuda_download_format(
+                    self.get_video_pix_fmt(cfg["input_file"])) != "nv12"):
+                cfg["hwaccel"] = amd_cozucu()
+                cfg["tam_gpu"] = False
+                cfg["tamgpu_yedek_notu"] = (
+                    "ℹ️ Kaynak 10-bit ve AMD H.264 kodlayıcısı 10-bit kabul "
+                    "etmiyor: bu iş TAM GPU yerine normal AMD hattıyla (8-bit) "
+                    "kodlanıyor. TAM GPU için H.265 ya da AV1 seçin.")
         elif codec_v in AMF_CODECS:
             cfg["hwaccel"] = amd_cozucu()
             cfg["tam_gpu"] = False
@@ -4285,6 +4452,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             cfg["hwaccel"] = amd_cozucu()
         else:
             cfg["hwaccel"] = ""
+
+        # Yalnizca H.264 kodlayan sekmelerde 10-bit salteri hic gosterilmiyor;
+        # arkadaki deger acik kalsa her iste "10-bit desteklenmiyor" notu
+        # cikardi. Kodek SECILEBILEN sekmede (SAF CUDA) not anlamli, kalir.
+        if codec_v in H264_DONANIM_KODEKLERI and "selected_codec" not in tab_vars:
+            cfg["ten_bit"] = False
 
         cfg["codec_a"] = "libopus" if cfg["container"] in ("mkv", "webm") else "aac"
         cfg["copy_audio"] = cfg["a_bitrate"].startswith("Kopyala")
@@ -4335,14 +4508,52 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     cfg["cikti_boyutu"] = (uzun, cift(uzun * 9 / 16))
             else:
                 cfg["cikti_boyutu"] = self.get_video_resolution(cfg["input_file"])
+            # TAM GPU olceklemesi kaynakla karsilastirma yapar (sr_amf yalnizca
+            # buyutur, esit boyutta olcekleme atlanir; bkz. build_filters).
+            cfg["kaynak_boyutu"] = self.get_video_resolution(cfg["input_file"])
+
+        # KLASOR MODU: ayarlar bir kez okunup her dosyaya uygulanir. Kullanici
+        # QP kadranina / ses kutusuna DOKUNMADIYSA o degerler arayuzde secili
+        # videoya gore otomatik konmustu; baska cozunurlukteki dosyalara aynen
+        # gecerse (or. 720p icin 151) 4K/480p dosyalarda camurlasma cikar.
+        # Bu yuzden dokunulmamis degerler HER DOSYANIN KENDISINE gore yeniden
+        # hesaplanir; elle secilmis degerlere dokunulmaz.
+        if input_file is not None and not is_remux:
+            cfg.update(self._dosyaya_ozel_otomatikler(cfg, tab_vars))
 
         cfg["output_file"] = self._build_output_path(cfg)
         return cfg
+
+    def _dosyaya_ozel_otomatikler(self, cfg, tab_vars):
+        """Elle degistirilmemis QP ve ses degerlerini cfg'deki dosyaya gore verir."""
+        degisen = {}
+        try:
+            cq_simdi = int(float(tab_vars["cq"].get()))
+        except Exception:
+            cq_simdi = None
+        if cq_simdi is not None and cq_simdi == tab_vars.get("cq_auto"):
+            kodek = "libvpx-vp9" if cfg["is_vp9"] else cfg["codec_v"]
+            boyut = self.get_video_resolution(cfg["input_file"])
+            degisen["cq_val"] = str(get_cq_default(kodek, cfg["scale"],
+                                                   boyut if all(boyut) else None))
+        ses_var = tab_vars.get("audio_bitrate")
+        if (ses_var is not None and hasattr(ses_var, "get")
+                and ses_var.get() == tab_vars.get("ses_auto")):
+            yol = cfg["input_file"]
+            hedef = otomatik_ses_hedefi(self.get_audio_bitrate(yol),
+                                        self.get_audio_channels(yol))
+            degisen["a_bitrate"] = hedef
+            degisen["copy_audio"] = hedef.startswith("Kopyala")
+        return degisen
 
     # Dogrulama mesajlari tek yerde: tekli secim de klasor modu da AYNI
     # kurallari uygulasin diye. Basligi ve metni dondurur, sorun yoksa None.
     def _job_sorunu(self, cfg):
         """cfg ile ilgili sorunu (baslik, metin) olarak dondurur; yoksa None."""
+        if not self.ffmpeg_hazir:
+            return ("FFmpeg Yok",
+                    "FFmpeg bulunamadı. Önce '⚙️ FFmpeg Yolu' düğmesiyle "
+                    "ffmpeg.exe ve ffprobe.exe'nin bulunduğu klasörü gösterin.")
         if not os.path.isfile(cfg["input_file"]):
             return ("Hata", f"Video dosyası bulunamadı:\n{cfg['input_file']}")
         if cfg["output_dir"] and not os.path.isdir(cfg["output_dir"]):
@@ -4654,6 +4865,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 self._thread_safe_log(f"⏱️ Video Toplam Süresi: {total_duration:.2f} saniye")
             else:
                 self._thread_safe_log("⚠️ Video süresi okunamadı: ilerleme çubuğu ve ETA çalışmayacak. (Dönüştürme normal şekilde devam eder.)")
+            # Kirpma varsa yuzde CIKTININ suresine gore hesaplanir.
+            total_duration = islenecek_sure(total_duration, cfg)
 
             # --- OLCUMLER ---
             # Komut kurmak icin gereken, ancak ancak GERCEKTEN denenerek
@@ -4725,6 +4938,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             )
 
             self._encode_start_time = time.time()
+            self._duraklatma_basi = None
 
             # Hata aninda gosterilmek uzere son ciktilar saklanir. FFmpeg'in gercek
             # hata satirlari ("Could not open encoder before EOF", "Conversion failed!"

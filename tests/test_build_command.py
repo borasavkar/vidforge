@@ -12,6 +12,7 @@ import os
 import sys
 
 import pytest
+from types import SimpleNamespace
 
 APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                    "VidForge.py")
@@ -158,13 +159,25 @@ def test_hardsub_secildiyse_gomulu_altyazi_izi_eklenmez():
 
 def test_mkv_gomulu_altyazi_kopyalanir():
     cmd, notes = nv.build_command(cfg(container="mkv"), probes(sub_codecs=["subrip", "ass"]))
-    assert "0:s?" in cmd and val_of(cmd, "-c:s") == "copy"
+    assert "0:s:0" in maps_of(cmd) and "0:s:1" in maps_of(cmd)
+    assert sub_codecs_of(cmd) == {0: "copy", 1: "copy"}
     assert any("altyazı izi korunuyor" in n for n in notes)
 
 
 def test_mov_text_matroskaya_kopyalanamaz_srt_ye_cevrilir():
     cmd, _ = nv.build_command(cfg(container="mkv"), probes(sub_codecs=["mov_text"]))
-    assert val_of(cmd, "-c:s") == "srt"
+    assert sub_codecs_of(cmd) == {0: "srt"}
+
+
+def test_karisik_gomulu_altyazilar_IZ_IZ_eslenir():
+    """
+    Eskiden toplu "-c:s srt" kullaniliyordu: kaynakta mov_text YANINDA resim
+    altyazi (PGS) varsa resim metne cevrilemedigi icin is komple cokuyordu.
+    """
+    cmd, _ = nv.build_command(cfg(container="mkv"),
+                              probes(sub_codecs=["mov_text", "hdmv_pgs_subtitle"]))
+    assert sub_codecs_of(cmd) == {0: "srt", 1: "copy"}
+    assert "0:s?" not in maps_of(cmd)
 
 
 def test_mp4_ciktisinda_altyazi_izi_eslenmez():
@@ -496,7 +509,8 @@ def test_tamgpu_HQ_buyutme_YALNIZ_calisir():
     Bu yuzden HQ acikken digerleri komuta GIRMEMELI.
     """
     vf, notes = nv.build_filters(
-        tamgpu_cfg(scale="720p", amf_sr=True, amf_frc=True), probes())
+        tamgpu_cfg(scale="720p", amf_sr=True, amf_frc=True,
+                   kaynak_boyutu=(640, 360)), probes())
     assert vf == ["sr_amf=w=1280:h=720:algorithm=2"]
     assert not any("vpp_amf" in f or "frc_amf" in f for f in vf)
     assert any("HQ büyütme" in n and "ATLANDI" in n for n in notes)
@@ -607,10 +621,17 @@ def test_hata_logu_yazilamayan_klasorde_TEMP_e_duser(tmp_path):
 
 
 def _sorun(**kw):
-    """_job_sorunu'yu arayuz olmadan cagirir (fonksiyon self kullanmiyor)."""
+    """_job_sorunu'yu arayuz olmadan cagirir (self'ten yalnizca ffmpeg_hazir okunur)."""
+    hazir = kw.pop("ffmpeg_hazir", True)
     c = amd_cfg(input_file=os.path.abspath(__file__), output_dir="",
                 is_remux=False, trim_start="", trim_end="", **kw)
-    return nv.FFmpegStudioPro._job_sorunu(None, c)
+    return nv.FFmpegStudioPro._job_sorunu(SimpleNamespace(ffmpeg_hazir=hazir), c)
+
+
+def test_ffmpeg_yokken_is_BASLAMAZ():
+    """Tekli ve klasor modu ayni dogrulamadan gecer; ikisi de korunur."""
+    sorun = _sorun(ffmpeg_hazir=False)
+    assert sorun is not None and "FFmpeg" in sorun[0]
 
 
 def test_kucuk_kare_calisan_sekmede_ENGELLENMEZ():
@@ -1462,8 +1483,9 @@ MODEL = r"C:\Program Files\VidForge\_internal\modeller\std.rnnn"
 
 def test_gurultu_temizleme_kapaliyken_ses_filtresi_yok():
     cmd, _ = nv.build_command(cfg(), probes())
-    assert "-af" not in cmd
     assert not any("arnndn" in str(p) for p in cmd)
+    # Opus'ta yalnizca kanal dizilimi duzeltmesi kalir (bkz. OPUS_KANAL_FILTRESI).
+    assert val_of(cmd, "-af") == nv.OPUS_KANAL_FILTRESI
 
 
 def test_gurultu_temizleme_acikken_arnndn_eklenir():
@@ -1471,7 +1493,7 @@ def test_gurultu_temizleme_acikken_arnndn_eklenir():
     af = val_of(cmd, "-af")
     assert af.startswith("arnndn=m=")
     # yol filtre grafigine kacislanarak gomulmeli (Windows ':' ve '\')
-    assert af == "arnndn=m=" + nv.escape_filter_path(MODEL)
+    assert af == "arnndn=m=" + nv.escape_filter_path(MODEL) + "," + nv.OPUS_KANAL_FILTRESI
     assert any("gürültüsü temizleniyor" in n for n in notes)
 
 
@@ -1500,7 +1522,7 @@ def test_gurultu_temizleme_amd_sekmesinde_de_calisir():
 
 def test_model_yoksa_is_bozulmaz_uyari_verilir():
     cmd, notes = nv.build_command(cfg(ses_temizle=True, rnn_model=None), probes())
-    assert "-af" not in cmd
+    assert "arnndn" not in (val_of(cmd, "-af") or "")
     assert any("bulunamadı" in n for n in notes)
 
 
@@ -1510,3 +1532,101 @@ def test_model_dosyasi_depoda_var():
     assert yol and os.path.getsize(yol) > 100_000
     with open(yol, encoding="ascii") as fh:
         assert fh.readline().startswith("rnnoise-nu model file")
+
+
+# ------------------------------------------- 2026-12 inceleme duzeltmeleri
+def test_tamgpu_HQ_buyutme_kucultmede_vpp_amfe_duser():
+    """Olculdu (ffmpeg 9.1): sr_amf 1080p -> 720p 'upscaling only' deyip cokuyor."""
+    vf, notes = nv.build_filters(
+        tamgpu_cfg(scale="720p", amf_sr=True, kaynak_boyutu=(1920, 1080)), probes())
+    assert vf == ["vpp_amf=w=1280:h=720:scale_type=bicubic"]
+    assert any("yalnızca BÜYÜTMEDE" in n for n in notes)
+
+
+def test_tamgpu_kaynak_boyutu_bilinmiyorsa_HQ_kullanilmaz():
+    vf, _ = nv.build_filters(tamgpu_cfg(scale="720p", amf_sr=True), probes())
+    assert not any("sr_amf" in f for f in vf)
+
+
+def test_tamgpu_hedef_kaynakla_ESITSE_olcekleme_atlanir():
+    vf, _ = nv.build_filters(
+        tamgpu_cfg(scale="1080p", amf_sr=True, kaynak_boyutu=(1920, 1080)), probes())
+    assert not any("sr_amf" in f or "vpp_amf=w=" in f for f in vf)
+
+
+def test_tamgpu_hedef_boyut_TEK_SAYI_uretmez():
+    """Sinemaskop 1920x802 -> 480p: 357 degil 356 (AMF tek sayiyi reddeder)."""
+    w, h = nv.tamgpu_hedef_boyut(tamgpu_cfg(scale="480p", cikti_boyutu=(1920, 802)))
+    assert (w % 2, h % 2) == (0, 0)
+    # cikti_boyutu yoksa 16:9 varsayimi da cift olmali
+    w, h = nv.tamgpu_hedef_boyut(tamgpu_cfg(scale="240p", cikti_boyutu=None))
+    assert (w % 2, h % 2) == (0, 0)
+
+
+@pytest.mark.parametrize("codec", ["h264_amf", "h264_nvenc"])
+def test_h264_donanim_kodlayicisi_10bit_almaz(codec):
+    c = amd_cfg(codec_v=codec, ten_bit=True) if codec.endswith("amf") \
+        else cfg(codec_v=codec, ten_bit=True)
+    cmd, notes = nv.build_command(c, probes())
+    assert "p010le" not in cmd
+    assert any("10-bit desteklemiyor" in n for n in notes)
+
+
+def test_saf_cuda_h264_10bit_kaynakta_kare_nv12ye_dusurulur():
+    """h264_nvenc 10-bit CUDA karesini '10 bit encode not supported' ile reddeder."""
+    c = cfg(codec_v="h264_nvenc", is_pure_cuda=True, ten_bit=True, hwaccel="cuda")
+    cmd, _ = nv.build_command(c, probes(cuda_frames=True, pix_fmt="yuv420p10le"))
+    assert "scale_cuda=format=nv12" in (vf_of(cmd) or "")
+
+
+def test_tamgpu_yedek_notu_loga_duser():
+    c = amd_cfg(codec_v="h264_amf", tamgpu_yedek_notu="ℹ️ deneme notu")
+    _, notes = nv.build_command(c, probes())
+    assert "ℹ️ deneme notu" in notes
+
+
+def test_onizleme_tamgpu_kareyi_sistem_bellegine_indirir():
+    """Olculdu: '-hwaccel amf' AMF karesi uretiyor, PNG onu alamiyordu."""
+    cmd = nv.build_preview_command(tamgpu_cfg(scale="720p"), probes(), "x.png", 1.0)
+    assert val_of(cmd, "-hwaccel_output_format") == "amf"
+    assert vf_of(cmd).endswith("hwdownload,format=nv12")
+    cmd = nv.build_preview_command(tamgpu_cfg(), probes(pix_fmt="yuv420p10le"), "x.png", 1.0)
+    assert vf_of(cmd) .endswith("hwdownload,format=p010le")
+
+
+def test_hevc_amf_mp4e_hvc1_etiketi_yazar():
+    cmd, _ = nv.build_command(amd_cfg(container="mp4", codec_a="aac"), probes())
+    assert val_of(cmd, "-tag:v") == "hvc1"
+    cmd, _ = nv.build_command(amd_cfg(container="mkv"), probes())
+    assert "-tag:v" not in cmd
+
+
+def test_opus_kanal_filtresi_yalnizca_opus_KODLANIRKEN():
+    # kopyalanan ses filtrelenemez
+    cmd, _ = nv.build_command(cfg(copy_audio=True), probes(audio_copy_ok=True))
+    assert "-af" not in cmd
+    # AAC 5.1(side)'i zaten kabul ediyor; filtreye gerek yok
+    cmd, _ = nv.build_command(cfg(container="mp4", codec_a="aac",
+                                  output_file=r"C:\video\cikti.mp4"), probes())
+    assert "-af" not in cmd
+
+
+@pytest.mark.parametrize("toplam,bas,son,beklenen", [
+    (3600, "", "", 3600),               # kirpma yok
+    (3600, "00:10:00", "00:11:00", 60),  # 1 dk kesit
+    (3600, "00:59:00", "", 60),         # yalnizca baslangic
+    (3600, "", "00:05:00", 300),        # yalnizca bitis
+    (3600, "00:10:00", "00:05:00", 3000),  # bitis baslangictan once: -t yok
+    (0, "00:10:00", "", 0),             # sure okunamadi
+])
+def test_islenecek_sure_kirpmayi_hesaba_katar(toplam, bas, son, beklenen):
+    assert nv.islenecek_sure(toplam, {"trim_start": bas, "trim_end": son}) == pytest.approx(beklenen)
+
+
+@pytest.mark.parametrize("kbps,kanal,beklenen", [
+    (320, 2, "128k"), (128, 2, nv.SES_KOPYALA), (96, 2, nv.SES_KOPYALA),
+    (448, 6, "256k"), (192, 6, nv.SES_KOPYALA),   # 5.1'de 128k'ya inilmez
+    (None, 6, nv.SES_KOPYALA), (320, None, "128k"),
+])
+def test_otomatik_ses_hedefi_kanal_sayisina_gore(kbps, kanal, beklenen):
+    assert nv.otomatik_ses_hedefi(kbps, kanal) == beklenen
