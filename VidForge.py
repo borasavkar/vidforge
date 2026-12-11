@@ -30,7 +30,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.3.0"
+SURUM = "2.3.1"
 
 
 def surum_metni():
@@ -96,6 +96,20 @@ def klasorde_goster(yol):
             subprocess.Popen(["open", "-R", tam])
         else:
             subprocess.Popen(["xdg-open", os.path.dirname(tam)])
+        return None
+    except Exception as e:
+        return str(e)
+
+
+def dosyayi_ac(yol):
+    """Dosyayi varsayilan programiyla acar; hata firlatmaz, metin dondurur."""
+    try:
+        if os.name == "nt":
+            os.startfile(yol)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", yol])
+        else:
+            subprocess.Popen(["xdg-open", yol])
         return None
     except Exception as e:
         return str(e)
@@ -1008,6 +1022,38 @@ def cuda_color_roundtrip_ok(pix_fmt):
     return cuda_download_format(pix_fmt) != "p016le"
 
 
+def h264_bit_duzelt(cfg):
+    """
+    Donanimsal H.264 kodlayicilarinin HICBIRI 10-bit almaz: h264_amf
+    "10-bit input video is not supported", h264_nvenc "10 bit encode not
+    supported" deyip isi baslatmiyor. (cfg, not) dondurur; 10-bit istenmisse
+    cfg'nin ten_bit=False kopyasi ve kullaniciya not, degilse (cfg, None).
+    SAF FONKSIYON. Kodlama da onizleme de BUNU kullanir; ikisi ayni kareyi
+    gormeli (bkz. cuda_kare_formati).
+    """
+    if cfg.get("codec_v") in H264_DONANIM_KODEKLERI and cfg.get("ten_bit"):
+        return dict(cfg, ten_bit=False), (
+            "ℹ️ Donanımsal H.264 kodlayıcıları 10-bit desteklemiyor; "
+            "8-bit olarak kodlanıyor. 10-bit için AV1 veya H.265 kullanın.")
+    return cfg, None
+
+
+def cuda_kare_formati(cfg, pix_fmt):
+    """
+    Filtre zincirinde (build_filters) CUDA karesinin GERCEK formati; RAM'e
+    indirirken (hwdownload) kullanilacak bicim budur. SAF FONKSIYON.
+
+    8-bit cikti istendiginde kare GPU'da nv12'ye dusurulur
+    (scale_cuda=format=nv12). Sonrasinda indirme formatini kaynaktan secmek
+    yanlis: 10-bit kaynakta "hwdownload,format=p010le" nv12 kareyi alamayip
+    "Failed to download frame: -22" ile isi durduruyordu.
+    """
+    cfg, _ = h264_bit_duzelt(cfg)
+    if not cfg.get("ten_bit") and not cfg.get("is_vp9"):
+        return "nv12"
+    return cuda_download_format(pix_fmt)
+
+
 def tamgpu_hedef_boyut(cfg):
     """
     TAM GPU hattinda olceklemenin hedef karesi (w, h); olcekleme yoksa None.
@@ -1159,7 +1205,7 @@ def build_filters(cfg, probes):
         if cuda_frames:
             # Indirme formati kaynagin bit derinligine gore secilmeli:
             # sabit "nv12" 10/12-bit kaynaklarda ffmpeg'i durduruyordu.
-            dl_fmt = cuda_download_format(probes.get("pix_fmt", ""))
+            dl_fmt = cuda_kare_formati(cfg, probes.get("pix_fmt", ""))
             notes.append("⚠️ UYARI: Saf CUDA sekmesinde CPU tabanlı renk filtresi aktif. "
                          f"Veri VRAM->RAM->VRAM kopyalanacak (format: {dl_fmt}). Bu işlem hızı düşürebilir.")
             vf_filters.extend(["hwdownload", f"format={dl_fmt}", color_filter, "hwupload_cuda"])
@@ -1207,6 +1253,7 @@ def build_preview_command(cfg, probes, cikti_png, zaman=None):
     bas = parse_time(cfg.get("trim_start")) or 0.0
     cmd.extend(["-ss", f"{(zaman if zaman is not None else bas):.3f}", "-i", cfg["input_file"]])
 
+    cfg, _ = h264_bit_duzelt(cfg)   # kodlamayla AYNI kare (bkz. build_command)
     vf, _ = build_filters(cfg, probes)
     if cfg.get("tam_gpu"):
         # PNG kodlayicisi AMF yuzeyini alamaz ("Function not implemented");
@@ -1222,7 +1269,7 @@ def build_preview_command(cfg, probes, cikti_png, zaman=None):
             # kare formati degistigi icin ikinci hwdownload cakiliyor).
             vf = vf[:-1]
         else:
-            vf = vf + ["hwdownload", f"format={cuda_download_format(probes.get('pix_fmt', ''))}"]
+            vf = vf + ["hwdownload", f"format={cuda_kare_formati(cfg, probes.get('pix_fmt', ''))}"]
     if vf:
         cmd.extend(["-vf", ",".join(vf)])
     cmd.extend(["-frames:v", "1", "-y", cikti_png])
@@ -1250,16 +1297,11 @@ def build_command(cfg, probes):
     notes = []
     if cfg.get("tamgpu_yedek_notu"):
         notes.append(cfg["tamgpu_yedek_notu"])
-    # Donanimsal H.264 kodlayicilarinin HICBIRI 10-bit almaz: h264_amf
-    # "10-bit input video is not supported", h264_nvenc "10 bit encode not
-    # supported" deyip isi baslatmiyor. 10-bit istense de 8-bit'e indirilir;
-    # build_filters da bu cfg'yi gordugu icin SAF CUDA'da kareyi GPU'da nv12'ye
-    # dusuren filtre (scale_cuda=format=nv12) devreye girer.
-    if cfg.get("codec_v") in H264_DONANIM_KODEKLERI and cfg.get("ten_bit"):
-        cfg = dict(cfg, ten_bit=False)
-        notes.append("ℹ️ Donanımsal H.264 kodlayıcıları 10-bit desteklemiyor; "
-                     "8-bit olarak kodlanıyor. 10-bit için AV1 veya H.265 "
-                     "kullanın.")
+    # H.264 + 10-bit -> 8-bit (bkz. h264_bit_duzelt). build_filters bu cfg'yi
+    # gordugu icin SAF CUDA'da kareyi GPU'da nv12'ye dusuren filtre de calisir.
+    cfg, bit_notu = h264_bit_duzelt(cfg)
+    if bit_notu:
+        notes.append(bit_notu)
     cuda_frames = probes.get("cuda_frames", False)
     is_pure_cuda = cfg["is_pure_cuda"]
     is_vp9 = cfg["is_vp9"]
@@ -3627,6 +3669,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         Kodlamayla AYNI filtre zincirini tek kareye uygulayip acar. Renk
         ayarlarini 40 dakikalik bir encode baslatmadan gorebilmek icin.
         """
+        if not self.ffmpeg_hazir:
+            messagebox.showerror(
+                "FFmpeg Yok",
+                "FFmpeg bulunamadı. Önce '⚙️ FFmpeg Yolu' düğmesiyle "
+                "ffmpeg.exe ve ffprobe.exe'nin bulunduğu klasörü gösterin.")
+            return
         if not self.video_path.get():
             messagebox.showerror("Hata", "Önce bir video seçin!")
             return
@@ -3647,6 +3695,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     # "onizleme = cikti" sozu etiketsiz kaynaklarda bozulur.
                     "renk_etiketsiz": not self.renk_etiketi_var_mi(cfg["input_file"]),
                 }
+                # Kodlamadaki 12-bit korumasinin aynisi (bkz. run_ffmpeg).
+                if (probes["cuda_frames"] and color_filter_of(cfg)
+                        and cuda_kare_formati(cfg, probes["pix_fmt"]) == "p016le"):
+                    probes["cuda_frames"] = False
                 # Kirpma yoksa videonun ortasindan bir kare al: ilk kare cogu
                 # zaman siyah acilis olur ve renk ayarini degerlendirmeye yaramaz.
                 zaman = parse_time(cfg.get("trim_start"))
@@ -3663,7 +3715,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 )
                 if sonuc.returncode == 0 and os.path.exists(png):
                     self._thread_safe_log(f"🖼️ Önizleme hazır ({zaman:.1f}. saniye): {png}")
-                    os.startfile(png)
+                    hata = dosyayi_ac(png)
+                    if hata:
+                        self._thread_safe_log(f"⚠️ Önizleme açılamadı: {hata}")
                 else:
                     self._thread_safe_log("❌ Önizleme üretilemedi:")
                     for satir in (sonuc.stderr or "").strip().splitlines()[-6:]:
@@ -3952,7 +4006,14 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
     def _akislar(self, filepath, tur):
         """Verilen turdeki ('video', 'audio', 'subtitle') akislar, dosya sirasiyla."""
         bilgi = self._probe_bilgi(filepath) or {}
-        return [s for s in bilgi.get("streams", []) if s.get("codec_type") == tur]
+        akislar = [s for s in bilgi.get("streams", []) if s.get("codec_type") == tur]
+        if tur == "video":
+            # Kapak resimleri (attached_pic: mjpeg/png poster) video akisi
+            # gibi gorunur. Komut "-map 0:V:0" ile onlari atliyor; bilgi de
+            # filmin kendisinden okunmali, posterden degil.
+            akislar = [s for s in akislar
+                       if (s.get("disposition") or {}).get("attached_pic") != 1]
+        return akislar
 
     def _ilk_akis(self, filepath, tur):
         akislar = self._akislar(filepath, tur)
@@ -4344,7 +4405,11 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             "is_remux": is_remux,
             "codec_v": codec_v,
             "input_file": input_file if input_file is not None else self.video_path.get(),
-            "sub_file": sub_file if sub_file is not None else self.sub_path.get(),
+            # Altyazi desteklemeyen sekmede (TAM GPU, SAF CUDA) dugme gizli;
+            # baska sekmede secilip KALMIS altyazi buraya sizmamali. Sizinca
+            # TAM GPU'nun yedek yolunda gorunmeyen altyazi videoya gomuluyordu.
+            "sub_file": ((sub_file if sub_file is not None else self.sub_path.get())
+                         if tab_vars.get("supports_subs", True) else ""),
             "container": tab_vars["container"].get(),
             "a_bitrate": oku("audio_bitrate", SES_KOPYALA),
             # Sadece-altyazi modunda CQ diye bir sey yok; "-" dosya adinda ve
@@ -4437,10 +4502,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     self.get_video_pix_fmt(cfg["input_file"])) != "nv12"):
                 cfg["hwaccel"] = amd_cozucu()
                 cfg["tam_gpu"] = False
+                atlanan = [ad for anahtar, ad in (("amf_sr", "HQ büyütme"),
+                                                  ("amf_frc", "kare hızı katlama"))
+                           if cfg.get(anahtar)]
                 cfg["tamgpu_yedek_notu"] = (
                     "ℹ️ Kaynak 10-bit ve AMD H.264 kodlayıcısı 10-bit kabul "
                     "etmiyor: bu iş TAM GPU yerine normal AMD hattıyla (8-bit) "
-                    "kodlanıyor. TAM GPU için H.265 ya da AV1 seçin.")
+                    "kodlanıyor. TAM GPU için H.265 ya da AV1 seçin."
+                    + (f" Bu hatta {' ve '.join(atlanan)} uygulanamadığı için "
+                       "ATLANDI." if atlanan else ""))
         elif codec_v in AMF_CODECS:
             cfg["hwaccel"] = amd_cozucu()
             cfg["tam_gpu"] = False
@@ -4878,7 +4948,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
             # 12-bit + renk filtresi: NVDEC kareyi cozebiliyor ama RAM'e
             # indirilemiyor. Isi patlatmak yerine filtreleri CPU'ya aliyoruz.
-            if cuda_frames and color_filter_of(cfg) and not cuda_color_roundtrip_ok(kaynak_pix):
+            # Kare GPU'da nv12'ye dusuruluyorsa (8-bit cikti) indirme MUMKUN;
+            # yalnizca kare gercekten 12-bit kaliyorsa CPU'ya alinir.
+            if (cuda_frames and color_filter_of(cfg)
+                    and cuda_kare_formati(cfg, kaynak_pix) == "p016le"):
                 cuda_frames = False
                 self._thread_safe_log(
                     f"⚠️ {kaynak_pix} kaynakta renk filtresi GPU belleğine indirilemiyor; "

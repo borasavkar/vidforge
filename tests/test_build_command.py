@@ -1630,3 +1630,35 @@ def test_islenecek_sure_kirpmayi_hesaba_katar(toplam, bas, son, beklenen):
 ])
 def test_otomatik_ses_hedefi_kanal_sayisina_gore(kbps, kanal, beklenen):
     assert nv.otomatik_ses_hedefi(kbps, kanal) == beklenen
+
+
+# ------------------------------------------- 2026-12 ikinci inceleme
+@pytest.mark.parametrize("codec,ten_bit,pix,beklenen", [
+    ("hevc_nvenc", False, "yuv420p10le", "nv12"),    # GPU'da nv12'ye dusuruldu
+    ("hevc_nvenc", True, "yuv420p10le", "p010le"),
+    ("hevc_nvenc", True, "yuv420p", "nv12"),
+    ("hevc_nvenc", True, "yuv420p12le", "p016le"),
+    ("h264_nvenc", True, "yuv420p10le", "nv12"),     # H.264 10-bit almaz
+])
+def test_cuda_kare_formati_GERCEK_kareyi_verir(codec, ten_bit, pix, beklenen):
+    assert nv.cuda_kare_formati(cfg(codec_v=codec, ten_bit=ten_bit), pix) == beklenen
+
+
+def test_saf_cuda_8bit_cikti_renk_filtresi_nv12_indirir():
+    """
+    Eskiden: scale_cuda=format=nv12 ARDINDAN hwdownload,format=p010le ->
+    'Failed to download frame: -22' (kare artik nv12).
+    """
+    c = cfg(is_pure_cuda=True, ten_bit=False, hwaccel="cuda",
+            color_preset="Karanlık Video Kurtarma")
+    vf = nv.build_filters(c, probes(cuda_frames=True, pix_fmt="yuv420p10le"))[0]
+    i = vf.index("scale_cuda=format=nv12")
+    assert vf[i + 1:i + 3] == ["hwdownload", "format=nv12"]
+
+
+def test_onizleme_h264_10bit_kodlamayla_AYNI_kareyi_gorur():
+    c = cfg(codec_v="h264_nvenc", is_pure_cuda=True, ten_bit=True, hwaccel="cuda")
+    cmd = nv.build_preview_command(c, probes(cuda_frames=True, pix_fmt="yuv420p10le"),
+                                   "x.png", 1.0)
+    assert "scale_cuda=format=nv12" in vf_of(cmd)
+    assert vf_of(cmd).endswith("hwdownload,format=nv12")
