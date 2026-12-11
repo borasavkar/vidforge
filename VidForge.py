@@ -304,13 +304,28 @@ CQ_RANGES = {
     # 480p SATIRI GERCEK ICERIKLE YENIDEN OLCULDU (2026-08-16). Eski deger
     # (30, 33) 1080p bir masterin kucultulmesinden TURETILMISTI; gercek 480p
     # kaynaklarda tutmuyor - bkz. av1_amf'teki ayrintili not.
+    #
+    # 4K VE 1440p SATIRLARI OLCULDU (2026-11-20). Eskileri (33-37 / 32-36)
+    # 1080p'den TURETILMISTI ve cok yanlisti: eski varsayilan QP37 4K'da
+    # hevc_amf'te VMAF 77.6 -> ~75, h264_amf'te ~65 veriyordu (hedef 90).
+    # Kaynak: jellyfish 4K (H.264 120 Mbps, 15 sn) -> kayipsiz ffv1 referans;
+    # 1440p icin ayni referans lanczos ile kucultuldu. Komutlar uygulamanin
+    # kendi collect_config/build_command ciktisi, VMAF varsayilan model
+    # (diger satirlarla ayni temel). Sinir noktalari:
+    #               4K: QP -> VMAF            1440p: QP -> VMAF
+    #   hevc_amf    27 -> 96.60  31 -> 89.92  27 -> 96.08  30 -> 91.34
+    #   h264_amf    25 -> 95.96  28 -> 90.99  24 -> 96.45  28 -> 89.94
+    #   av1_amf    100 -> 96.16 127 -> 90.31  97 -> 96.15 125 -> 90.09
+    # Bit hizi (4K, ust sinir): hevc ~20, h264 ~28, av1 ~21 Mbps.
+    # DIKKAT: tek kaynak. Kaynak H.264 olsa da 120 Mbps, onceki 4K
+    # kaynagindan cok daha temiz; yine de ham degil.
     "hevc_amf": {
-        "4K": (33, 37), "1440p": (32, 36), "1080p": (27, 32), "720p": (29, 33),
+        "4K": (27, 31), "1440p": (27, 30), "1080p": (27, 32), "720p": (29, 33),
         "480p": (22, 30), "360p": (26, 32), "240p": (26, 31),
         "default": (27, 32)
     },
     "h264_amf": {
-        "4K": (33, 37), "1440p": (32, 36), "1080p": (31, 35), "720p": (30, 34),
+        "4K": (25, 28), "1440p": (24, 28), "1080p": (31, 35), "720p": (30, 34),
         "480p": (29, 32), "360p": (28, 31), "240p": (27, 30),
         "default": (31, 35)
     },
@@ -333,8 +348,8 @@ CQ_RANGES = {
     # kaynakla (test.y4m) olculdu, 4K satiri H.264 ile sikistirilmis bir
     # kaynakla. Sikistirilmis referansa karsi VMAF egrisi yatiklasir ve 96'ya
     # zor ulasir. Duzeltmek icin HAM (y4m/kayipsiz) bir 4K kaynak gerekir.
-    # 1440p icin hicbir olcum YOK; 4K satiri kullaniliyor - kaliteden yana
-    # hata yapmak icin (turetilmis yuksek QP degerleri kanitla celisti).
+    # [GECERSIZ - 2026-11-20: 4K ve 1440p cok daha temiz bir kaynakla
+    # (jellyfish 120 Mbps) yeniden olculdu, asagidaki notlara bakin.]
     # TUM SATIRLAR GERCEK ICERIKLE OLCULDU (2026-08-17).
     #
     # Kullanici "480p bir videoda CQ146 secince netlik bozuluyor" dedi ve
@@ -361,10 +376,12 @@ CQ_RANGES = {
     # QP istiyor). Cozunurluge gore tablo kacinilmaz olarak kaba bir tahmin;
     # kullanicinin kadrani elle oynatabilmesi bu yuzden onemli.
     #
-    # 1440p ve 4K icin gercek kaynak yok; 4K satiri daha once gercek 4K
-    # icerikle olculmustu, 1440p ona esitlendi.
+    # 4K ve 1440p 2026-11-20'de jellyfish 120 Mbps ile YENIDEN olculdu (bkz.
+    # hevc_amf ustundeki tablo). Eski 4K satiri (70, 104) sikistirilmis bir
+    # kaynaktan geliyordu ve FAZLA TEMKINLIYDI: QP104 VMAF 95.3 veriyor, yani
+    # hedef 90 degil 95; dosya gereksiz buyuktu (104: 61 MB, 127: 40 MB).
     "av1_amf": {
-        "4K": (70, 104), "1440p": (70, 104), "1080p": (96, 138),
+        "4K": (100, 127), "1440p": (97, 125), "1080p": (96, 138),
         "720p": (118, 151), "480p": (61, 110), "360p": (94, 136),
         "240p": (94, 132),
         "default": (96, 138)

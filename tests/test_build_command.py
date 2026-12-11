@@ -644,12 +644,12 @@ def test_orijinal_secilince_band_KAYNAGIN_cozunurlugunden_gelir():
     """
     Kusur: "Orijinal" tabloda bir satir adi degil, o yuzden dogrudan "default"
     (1080p turevi) satira dusuluyordu. 4K bir kaynakta bu sessizce yanlis
-    tavsiye uretiyordu -- av1_amf'te olculen 4K bandi 70-104 iken sekme
-    144'te aciliyor ve 144, gercek 4K icerikte VMAF 90'in ALTINA denk geliyor.
+    tavsiye uretiyordu -- av1_amf'te olculen 4K bandi 100-127 iken sekme
+    138'de aciliyor ve 138, gercek 4K icerikte VMAF 90'in ALTINA denk geliyor.
     """
     assert nv.get_cq_range("av1_amf", "Orijinal") == (96, 138)           # kaynak bilinmiyor
-    assert nv.get_cq_range("av1_amf", "Orijinal", (3840, 2160)) == (70, 104)
-    assert nv.get_cq_default("av1_amf", "Orijinal", (3840, 2160)) == 104
+    assert nv.get_cq_range("av1_amf", "Orijinal", (3840, 2160)) == (100, 127)
+    assert nv.get_cq_default("av1_amf", "Orijinal", (3840, 2160)) == 127
     # Kucuk kaynak da dogru bandi almali (kullanicinin 320x240 dosyasi).
     assert nv.get_cq_range("av1_amf", "Orijinal", (320, 240)) == (94, 132)
     # Acikca bir olcek secildiyse kaynak boyutu KARISMAZ.
@@ -688,12 +688,29 @@ def test_av1_4k_satiri_TURETILMIS_DEGIL_olculmus():
     """
     4K satiri gercek 4K olcumunden gelir, 1080p'den uzatilarak DEGIL.
     Turetilmis deger (156, 172) idi ve kanitla celisti; bu test onun geri
-    gelmesini engeller.
+    gelmesini engeller. 2026-11-20'de jellyfish 120 Mbps ile yeniden olculdu.
     """
     dort_k = nv.get_cq_range("av1_amf", "4K")
-    assert dort_k == (70, 104), dort_k
+    assert dort_k == (100, 127), dort_k
     # Turetme "4K'da daha YUKSEK QP" diyordu; olcum tersini soyledi.
-    assert dort_k[0] < nv.get_cq_range("av1_amf", "1080p")[0]
+    assert dort_k[1] < nv.get_cq_range("av1_amf", "1080p")[1]
+
+
+@pytest.mark.parametrize("codec,dort_k,bin440", [
+    ("hevc_amf", (27, 31), (27, 30)),
+    ("h264_amf", (25, 28), (24, 28)),
+    ("av1_amf", (100, 127), (97, 125)),
+])
+def test_amd_4k_ve_1440p_satirlari_OLCULMUS(codec, dort_k, bin440):
+    """
+    2026-11-20 olcumu (jellyfish 4K 120 Mbps, kayipsiz referans, VMAF 96/90).
+    Eski hevc/h264 satirlari (33-37 / 32-36) 1080p'den TURETILMISTI ve 4K'da
+    VMAF ~75 (hevc) / ~65 (h264) veriyordu. Turetilmis degerlerin geri
+    gelmesini engeller: 4K/1440p ust siniri 1080p'ninkini ASMAMALI.
+    """
+    assert nv.get_cq_range(codec, "4K") == dort_k
+    assert nv.get_cq_range(codec, "1440p") == bin440
+    assert dort_k[1] <= nv.get_cq_range(codec, "1080p")[1]
 
 
 @pytest.mark.parametrize("ten_bit,beklenen", [(True, "p010le"), (False, "nv12")])
