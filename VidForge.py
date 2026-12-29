@@ -30,7 +30,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.3.1"
+SURUM = "2.4.0"
 
 
 def surum_metni():
@@ -737,6 +737,10 @@ SUB_EXTS = ('.srt', '.ass', '.vtt')
 # kartlari zaten cok yer kapliyor; log otomatik kaydigi icin en son satirlar
 # her zaman gorunur kalir.
 LOG_SATIR_SAYISI = 3
+
+# Kuyruk bosken gosterilen yonlendirme
+KUYRUK_BOS_METNI = ("Kuyruk boş — videoları buraya sürükleyin ya da "
+                    "'Kuyruğa Ekle' ile birden çok dosya seçin.")
 
 # Altyazi dugmesinin bos haldeki metni (secilince dosya adiyla degisir)
 SUB_BTN_BOS = "💬 Altyazı Ekle"
@@ -2029,14 +2033,18 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # 1.5. KUYRUK (medya seçiminin hemen altında)
         frame_queue = self.create_card(self.ust_alan, "📋 Dönüştürme Kuyruğu")
         frame_queue.pack(fill="x", padx=15, pady=(0, 5))
+        self.frame_queue = frame_queue      # surukle-birak hedefi (bkz. _on_drop_kuyruk)
 
+        self.lbl_queue = ctk.CTkLabel(frame_queue, text=KUYRUK_BOS_METNI,
+                                      font=("Arial", 11), text_color="#AAAAAA", anchor="w")
+        self.lbl_queue.pack(fill="x", padx=15)
         queue_top = ctk.CTkFrame(frame_queue, fg_color="transparent")
         queue_top.pack(fill="x", padx=10, pady=(0, 5))
-        self.lbl_queue = ctk.CTkLabel(queue_top, text="Kuyruk boş — 'Dönüştür' mevcut ayarları hemen çalıştırır.",
-                                      font=("Arial", 11), text_color="#AAAAAA", anchor="w")
-        self.lbl_queue.pack(side="left", fill="x", expand=True)
         ctk.CTkButton(queue_top, text="➕ Kuyruğa Ekle", width=130,
                       command=self.add_to_queue).pack(side="left", padx=3)
+        # Yukarida secili videoyu, elle secilen altyazisiyla birlikte ekler.
+        ctk.CTkButton(queue_top, text="⬆️ Seçili Videoyu Ekle", width=160,
+                      command=self.add_selected_to_queue).pack(side="left", padx=3)
         # Klasor modu kuyrugun bir ozelligi: tek tek eklemek yerine klasordeki
         # tum videolari ayni ayarlarla bir seferde ekler.
         ctk.CTkButton(queue_top, text="📁 Klasör Ekle", width=125, fg_color="#2fa572",
@@ -2236,18 +2244,38 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             self.TkdndVersion = TkinterDnD._require(self)
             self.drop_target_register(DND_FILES)
             self.dnd_bind('<<Drop>>', self._on_drop)
+            # Kuyruk karti AYRI bir hedef: tkdnd imlecin altindaki en yakin
+            # kayitli widget'i secer, yani buraya birakilan pencereye gitmez.
+            self.frame_queue.drop_target_register(DND_FILES)
+            self.frame_queue.dnd_bind('<<Drop>>', self._on_drop_kuyruk)
         except Exception as e:
             # Sessizce yutma: eskiden bos bir 'except: pass' vardi ve ozelligin
             # hic calismadigi yillarca fark edilmiyordu.
             self.log(f"⚠️ Sürükle-bırak başlatılamadı: {e}")
 
-    def _on_drop(self, event):
+    def _birakilan_yollar(self, event):
         # Birden fazla dosya birakildiginda event.data "{C:/a b.mkv} C:/c.srt"
         # bicimindedir; ayristirmayi Tcl'e birakmak bosluklu yollari da cozer.
         try:
-            paths = [p for p in self.tk.splitlist(event.data) if p]
+            return [p for p in self.tk.splitlist(event.data) if p]
         except Exception:
-            paths = [event.data.strip('{}')]
+            return [event.data.strip('{}')]
+
+    def _on_drop_kuyruk(self, event):
+        """Kuyruk kartina birakilan her sey (coklu dosya, klasor) kuyruga girer."""
+        paths = self._birakilan_yollar(event)
+        # ERTELENIR: ekleme soru penceresi acabiliyor. Pencere birakma olayinin
+        # icinde acilirsa surukleyen program (Explorer) cevap gelene dek donar.
+        self.after(10, lambda: self._yollari_kuyruga_ekle(paths))
+        return getattr(event, "action", None)
+
+    def _on_drop(self, event):
+        paths = self._birakilan_yollar(event)
+
+        # Video alani TEK dosya tutar. Birden cok video birakildiginda eskiden
+        # yalnizca ilki aliniyor, kalani sessizce kayboluyordu.
+        if sum(os.path.splitext(p)[1].lower() in VIDEO_EXTS for p in paths) > 1:
+            return self._on_drop_kuyruk(event)
 
         video = next((p for p in paths if os.path.splitext(p)[1].lower() in VIDEO_EXTS), None)
         sub = next((p for p in paths if os.path.splitext(p)[1].lower() in SUB_EXTS), None)
@@ -3430,19 +3458,79 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 text_color="#00FF00")
         else:
             self.lbl_queue.configure(
-                text="Kuyruk boş — 'Dönüştür' mevcut ayarları hemen çalıştırır.",
+                text=KUYRUK_BOS_METNI,
                 text_color="#AAAAAA")
 
     def add_to_queue(self):
-        if self.current_process is not None:
-            messagebox.showinfo("Kuyruk", "Dönüştürme sürerken kuyruğa ekleyebilirsiniz, "
-                                          "ancak mevcut çalışma bittikten sonra işlenir.")
+        """Bir ya da BIRDEN COK video sectirip hepsini kuyruga ekler."""
+        yollar = filedialog.askopenfilenames(
+            title="Kuyruğa eklenecek videoları seçin (Ctrl/Shift ile birden çok)",
+            initialdir=self.last_video_dir or None,
+            filetypes=[("Tüm Video Dosyaları", " ".join("*" + e for e in VIDEO_EXTS)), ("Tüm Dosyalar", "*.*")]
+        )
+        if yollar:
+            self._yollari_kuyruga_ekle(list(yollar))
+
+    def add_selected_to_queue(self):
+        """Medya Secimi alanindaki videoyu (secili altyazisiyla) kuyruga ekler."""
         job = self._prepare_job()
         if job is None:
+            return
+        if os.path.normcase(os.path.abspath(job["output_file"])) in self._kuyruktaki_ciktilar():
+            messagebox.showinfo("Zaten Kuyrukta",
+                                "Bu video aynı çıktı adıyla zaten kuyrukta:\n"
+                                f"{os.path.basename(job['output_file'])}")
             return
         self.job_queue.append(job)
         self._refresh_queue_view()
         self.log(f"➕ Kuyruğa eklendi ({len(self.job_queue)}): {os.path.basename(job['output_file'])}")
+        self._calisirken_eklendi_notu()
+
+    def _kuyruktaki_ciktilar(self):
+        return {os.path.normcase(os.path.abspath(j["output_file"])) for j in self.job_queue}
+
+    def _calisirken_eklendi_notu(self):
+        # run_queue baslarken listenin kopyasini alir; sonradan eklenen isler
+        # o calismaya girmez. Pencere yerine log: her birakmada onay istemesin.
+        if self.current_process is not None:
+            self.log("ℹ️ Şu an bir dönüştürme sürüyor. Yeni eklenenler kuyrukta "
+                     "bekler; bitince 'Dönüştür'e yeniden basın.")
+
+    def _yollari_kuyruga_ekle(self, yollar):
+        """
+        Dosya/klasor yollarini kuyruga ekler (coklu secim ve surukle-birak).
+
+        Altyazi, klasor modundaki gibi videonun yanindaki ayni adli dosyadan
+        bulunur; tek video ile tek altyazi BIRLIKTE birakildiysa adi tutmasa
+        da ikisi eslesir.
+        """
+        videolar, altyazilar, desteklenmeyen = [], [], []
+        for yol in map(os.path.normpath, yollar):
+            uzanti = os.path.splitext(yol)[1].lower()
+            if os.path.isdir(yol):
+                alt = (self._alt_klasorde_video_var_mi(yol)
+                       and self._alt_klasor_sor(os.path.basename(yol)))
+                videolar.extend(self._klasordeki_videolar(yol, alt))
+            elif uzanti in VIDEO_EXTS:
+                videolar.append(yol)
+            elif uzanti in SUB_EXTS:
+                altyazilar.append(yol)
+            else:
+                desteklenmeyen.append(yol)
+
+        for yol in desteklenmeyen:
+            self.log(f"⚠️ Desteklenmeyen dosya türü: {os.path.basename(yol)}")
+        videolar = list(dict.fromkeys(videolar))
+        if not videolar:
+            messagebox.showinfo("Video Bulunamadı",
+                                "Kuyruğa eklenecek desteklenen bir video yok.")
+            return
+
+        elle = {}
+        if len(videolar) == 1 and len(altyazilar) == 1:
+            elle[videolar[0]] = altyazilar[0]
+        self.last_video_dir = os.path.dirname(videolar[0])
+        self._videolari_kuyruga_ekle(videolar, elle)
 
     # =======================================================
     # KLASORDEKI TUM VIDEOLAR (TOPLU EKLEME)
@@ -3512,12 +3600,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         return os.path.join(klasor, sorted(adaylar, key=oncelik)[0])
 
+    def _alt_klasor_sor(self, ad):
+        return messagebox.askyesno(
+            "Alt Klasörler",
+            f"'{ad}' klasörünün alt klasörlerinde de video var.\n\nOnlar da eklensin mi?\n\n"
+            "Evet: alt klasörler dahil\nHayır: yalnızca bu klasör")
+
     def select_folder(self):
         """
         Bir klasordeki TUM videolari, o an secili sekme ayarlariyla kuyruga ekler.
-
-        Ayarlar bir kez okunur ve her dosyaya aynen uygulanir; tek fark girdi
-        dosyasi ve (altyazi destekleyen sekmelerde) o videoyla eslesen altyazidir.
         """
         klasor = filedialog.askdirectory(
             title="Videoların bulunduğu klasörü seçin",
@@ -3525,13 +3616,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         if not klasor:
             return
 
-        alt_klasorler = False
-        if self._alt_klasorde_video_var_mi(klasor):
-            alt_klasorler = messagebox.askyesno(
-                "Alt Klasörler",
-                "Alt klasörlerde de video var.\n\nOnlar da eklensin mi?\n\n"
-                "Evet: alt klasörler dahil\nHayır: yalnızca bu klasör")
-
+        alt_klasorler = (self._alt_klasorde_video_var_mi(klasor)
+                         and self._alt_klasor_sor(os.path.basename(klasor)))
         videolar = self._klasordeki_videolar(klasor, alt_klasorler)
         if not videolar:
             messagebox.showinfo("Video Bulunamadı",
@@ -3539,18 +3625,38 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return
 
         self.last_video_dir = klasor
+        self._videolari_kuyruga_ekle(videolar)
+
+    def _videolari_kuyruga_ekle(self, videolar, elle_altyazi=None):
+        """
+        Verilen videolari o an secili sekme ayarlariyla kuyruga ekler ve
+        eklenen is sayisini dondurur. Coklu secim, surukle-birak ve klasor
+        modu BURADA birlesir.
+
+        Ayarlar her dosyaya aynen uygulanir; tek fark girdi dosyasi ve (altyazi
+        destekleyen sekmelerde) o videoyla eslesen altyazidir. elle_altyazi:
+        {video: altyazi}, ada gore eslestirmenin yerine gecer.
+        """
+        elle_altyazi = elle_altyazi or {}
         tab_vars = self.tabs.get(self.tabview.get(), {})
         altyazi_destegi = tab_vars.get("supports_subs", True)
         is_remux = tab_vars.get("is_remux", False)
 
-        self.log(f"📁 {len(videolar)} video taranıyor: {klasor}")
+        self.log(f"🔎 {len(videolar)} video taranıyor...")
         self.update_idletasks()
 
         # Altyazi eslestirmesi ONCE yapilir (ucuz, diske tek bakis) - cunku
         # sonucu kullaniciya sormamiz gerekebiliyor.
-        eslesmeler = {v: (self._eslesen_altyazi(v) if altyazi_destegi else "")
+        eslesmeler = {v: ((elle_altyazi.get(v) or self._eslesen_altyazi(v))
+                          if altyazi_destegi else "")
                       for v in videolar}
         eslesen_sayi = sum(1 for a in eslesmeler.values() if a)
+
+        # Ustte elle secilen altyazi tek bir videoya aittir; toplu eklemede
+        # yanlis filme gomulmesin diye KULLANILMAZ, ama sessizce de gecilmez.
+        if self.sub_path.get() and altyazi_destegi and not elle_altyazi:
+            self.log("ℹ️ Yukarıda seçili altyazı bu dosyalara uygulanmadı. Onunla "
+                     "eklemek için 'Seçili Videoyu Ekle' düğmesini kullanın.")
 
         # Kodlayan sekmelerde altyazi GOMULUR ve geri alinamaz. Klasordeki
         # altyazilari sessizce videolara yakmak buyuk bir surpriz olurdu;
@@ -3559,7 +3665,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         if eslesen_sayi and not is_remux:
             if not messagebox.askyesno(
                     "Altyazılar Bulundu",
-                    f"{eslesen_sayi} videonun yanında aynı adlı altyazı dosyası var.\n\n"
+                    f"{eslesen_sayi} video için altyazı dosyası bulundu.\n\n"
                     "Bu altyazılar videonun GÖRÜNTÜSÜNE GÖMÜLSÜN mü?\n"
                     "(Gömülen altyazı sonradan kapatılamaz.)\n\n"
                     "Hayır derseniz videolar altyazısız dönüştürülür."):
@@ -3571,6 +3677,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # calistirildiginda klasor artik "x_HEVC_1080p_CQ31.mkv" gibi dosyalarla
         # dolu olur ve onlar da kuyruga girerdi.
         ciktilar = set()
+        # Ayni ciktiyi yazacak iki is birbirinin ustune yazardi: ayni dosyanin
+        # iki kez birakilmasi ya da "a.mp4" ile "a.mkv"nin ayni ada cikmasi.
+        dolu_ciktilar = self._kuyruktaki_ciktilar()
 
         for sira, video in enumerate(videolar, 1):
             alt = eslesmeler[video]
@@ -3584,7 +3693,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 atlanan.append((video, sorun[1].splitlines()[0]))
                 continue
 
-            ciktilar.add(os.path.normcase(cfg["output_file"]))
+            cikti = os.path.normcase(os.path.abspath(cfg["output_file"]))
+            if cikti in dolu_ciktilar:
+                atlanan.append((video, "aynı çıktı adıyla bir iş zaten kuyrukta"))
+                continue
+            dolu_ciktilar.add(cikti)
+            ciktilar.add(cikti)
             if os.path.exists(cfg["output_file"]):
                 mevcut_olanlar.append(cfg)
             isler.append(cfg)
@@ -3597,7 +3711,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # Kendi ciktisi olan girdileri ele
         onceki = len(isler)
         isler = [c for c in isler
-                 if os.path.normcase(c["input_file"]) not in ciktilar]
+                 if os.path.normcase(os.path.abspath(c["input_file"])) not in ciktilar]
         if onceki != len(isler):
             atlanan.append((f"{onceki - len(isler)} dosya",
                             "bu ayarların çıktısı olduğu için atlandı"))
@@ -3609,22 +3723,22 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         if not isler:
             messagebox.showinfo(
                 "Eklenecek İş Yok",
-                "Klasördeki videoların hiçbiri eklenemedi.\n\n"
+                "Videoların hiçbiri eklenemedi.\n\n"
                 + "\n".join(f"• {os.path.basename(v)}: {n}" for v, n in atlanan[:10]))
-            return
+            return 0
 
         # Uzerine yazma SORUSU BIR KEZ sorulur: 40 dosya icin 40 kez sormak
         # kullanilamaz bir arayuz olurdu.
         if mevcut_olanlar:
             cevap = messagebox.askyesnocancel(
                 "Bazı Çıktılar Zaten Var",
-                f"{len(mevcut_olanlar)} videonun çıktısı klasörde zaten mevcut.\n\n"
+                f"{len(mevcut_olanlar)} videonun çıktısı zaten mevcut.\n\n"
                 "Evet: üzerine yazılsın\n"
                 "Hayır: bu dosyalar atlansın\n"
                 "İptal: hiçbir şey eklenmesin")
             if cevap is None:
-                self.log("⚠️ Klasör ekleme iptal edildi.")
-                return
+                self.log("⚠️ Kuyruğa ekleme iptal edildi.")
+                return 0
             if not cevap:
                 atlanacak = {id(c) for c in mevcut_olanlar}
                 isler = [c for c in isler if id(c) not in atlanacak]
@@ -3632,21 +3746,25 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 if not isler:
                     messagebox.showinfo("Eklenecek İş Yok",
                                         "Tüm çıktılar zaten mevcut; hiçbir iş eklenmedi.")
-                    return
+                    return 0
 
         self.job_queue.extend(isler)
         self._refresh_queue_view()
-        self.log(f"📁 Kuyruğa {len(isler)} iş eklendi (klasör: {os.path.basename(klasor)})")
+        self.log(f"📁 Kuyruğa {len(isler)} iş eklendi (toplam {len(self.job_queue)}).")
         for cfg in isler:
             self._sub_kodlama_uyar(cfg)
         for video, neden in atlanan:
             self.log(f"   ⏭️ Atlandı — {os.path.basename(video)}: {neden}")
 
-        ozet = f"{len(isler)} video kuyruğa eklendi."
+        self._calisirken_eklendi_notu()
+        # Hepsi girdiyse liste zaten gosteriyor. Eksik varsa pencere acilir:
+        # log 3 satir oldugu icin atlananlar orada gozden kacardi.
         if atlanan:
-            ozet += f"\n{len(atlanan)} kayıt atlandı (ayrıntılar terminalde)."
-        ozet += "\n\n'Dönüştür' düğmesi hepsini sırayla işler."
-        messagebox.showinfo("Klasör Eklendi", ozet)
+            messagebox.showinfo(
+                "Bazı Videolar Atlandı",
+                f"{len(isler)} video kuyruğa eklendi, {len(atlanan)} kayıt atlandı:\n\n"
+                + "\n".join(f"• {os.path.basename(v)}: {n}" for v, n in atlanan[:10]))
+        return len(isler)
 
     def remove_last_from_queue(self):
         if self.job_queue:
@@ -4788,8 +4906,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 self.current_output_file = cfg["output_file"]
                 self.delete_requested = False
                 self.run_ffmpeg(cfg, son_is=(sira == toplam))
-                if not self.stop_requested and toplam > 1:
-                    self.after(0, self._pop_finished_job)
+                if not self.stop_requested:
+                    self.after(0, self._pop_finished_job, cfg)
             if toplam > 1 and not self.stop_requested:
                 self._thread_safe_log(f"🏁 KUYRUKTAKİ {toplam} İŞİN TAMAMI BİTTİ.")
         finally:
@@ -4802,9 +4920,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             self.after(0, _bitir)
             self.current_process = None
 
-    def _pop_finished_job(self):
-        if self.job_queue:
-            self.job_queue.pop(0)
+    def _pop_finished_job(self, cfg):
+        """
+        Biten isi kuyruktan duser. Sira numarasiyla degil KIMLIGIYLE aranir:
+        kuyruktan gelmeyen tek is baskasini dusurmesin, tek islik kuyruk da
+        bittikten sonra listede kalmasin.
+        """
+        kalan = [j for j in self.job_queue if j is not cfg]
+        if len(kalan) != len(self.job_queue):
+            self.job_queue[:] = kalan
             self._refresh_queue_view()
 
     def _kaynak_akis_dokumu(self, kaynak):

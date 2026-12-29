@@ -1662,3 +1662,158 @@ def test_onizleme_h264_10bit_kodlamayla_AYNI_kareyi_gorur():
                                    "x.png", 1.0)
     assert "scale_cuda=format=nv12" in vf_of(cmd)
     assert vf_of(cmd).endswith("hwdownload,format=nv12")
+
+
+# ---------------------------------------------------------------- kuyruk
+class _Mesaj:
+    """messagebox yerine gecer; sorulara verilen cevap `cevap`tir."""
+    def __init__(self, cevap=True):
+        self.cevap, self.acilan = cevap, []
+
+    def __getattr__(self, tur):
+        def _goster(baslik, metin="", **kw):
+            self.acilan.append((baslik, metin))
+            return self.cevap
+        return _goster
+
+
+class _Kuyruk:
+    """Pencere acmadan kuyruk metodlarini calistiran sahte uygulama."""
+    for _ad in ("_birakilan_yollar", "_on_drop", "_on_drop_kuyruk", "add_to_queue",
+                "add_selected_to_queue", "_kuyruktaki_ciktilar",
+                "_calisirken_eklendi_notu", "_yollari_kuyruga_ekle",
+                "_videolari_kuyruga_ekle", "_klasordeki_videolar",
+                "_alt_klasorde_video_var_mi", "_alt_klasor_sor",
+                "_eslesen_altyazi", "_pop_finished_job"):
+        locals()[_ad] = getattr(nv.FFmpegStudioPro, _ad)
+    del _ad
+
+    def __init__(self, supports_subs=True, is_remux=False):
+        self.job_queue, self.loglar = [], []
+        self.current_process, self.last_video_dir = None, ""
+        self.tabs = {"S": {"supports_subs": supports_subs, "is_remux": is_remux}}
+        self.tabview = SimpleNamespace(get=lambda: "S")
+        self.secili = {"video": "", "sub": ""}
+        self.video_path = SimpleNamespace(get=lambda: self.secili["video"],
+                                          set=lambda v: self.secili.update(video=v))
+        self.sub_path = SimpleNamespace(get=lambda: self.secili["sub"],
+                                        set=lambda v: self.secili.update(sub=v))
+        self.tk = SimpleNamespace(splitlist=lambda veri: veri)
+
+    log = lambda self, m: self.loglar.append(m)
+    after = lambda self, ms, f, *a: f(*a)
+    update_idletasks = _refresh_queue_view = _refresh_sub_button = lambda self: None
+    _sub_kodlama_uyar = lambda self, c: None
+    _job_sorunu = lambda self, c: None
+
+    def collect_config(self, input_file, sub_file):
+        return {"input_file": input_file, "sub_file": sub_file,
+                "output_file": os.path.splitext(input_file)[0] + "_X.mkv"}
+
+    def girdiler(self):
+        return [os.path.basename(j["input_file"]) for j in self.job_queue]
+
+
+@pytest.fixture
+def mesaj(monkeypatch):
+    m = _Mesaj()
+    monkeypatch.setattr(nv, "messagebox", m)
+    return m
+
+
+def _dosyalar(klasor, *adlar):
+    yollar = []
+    for ad in adlar:
+        (klasor / ad).parent.mkdir(parents=True, exist_ok=True)
+        (klasor / ad).write_bytes(b"x")
+        yollar.append(str(klasor / ad))
+    return yollar
+
+
+def test_kuyruga_ekle_coklu_secim(tmp_path, mesaj, monkeypatch):
+    yollar = _dosyalar(tmp_path, "b.mkv", "a.mp4", "c.avi")
+    monkeypatch.setattr(nv.filedialog, "askopenfilenames", lambda **kw: tuple(yollar))
+    u = _Kuyruk()
+    u.add_to_queue()
+    assert u.girdiler() == ["b.mkv", "a.mp4", "c.avi"]
+    assert mesaj.acilan == []
+
+
+def test_secim_iptal_edilirse_kuyruk_degismez(mesaj, monkeypatch):
+    monkeypatch.setattr(nv.filedialog, "askopenfilenames", lambda **kw: "")
+    u = _Kuyruk()
+    u.add_to_queue()
+    assert u.job_queue == [] and mesaj.acilan == []
+
+
+def test_kuyruga_birakilan_tek_video_eklenir_secili_video_degismez(tmp_path, mesaj):
+    u = _Kuyruk()
+    u._on_drop_kuyruk(SimpleNamespace(data=_dosyalar(tmp_path, "a b.mkv"), action="copy"))
+    assert u.girdiler() == ["a b.mkv"]
+    assert u.secili["video"] == ""
+
+
+def test_pencereye_birakma(tmp_path, mesaj):
+    """Tek video secim alanina, birden cok video kuyruga gider."""
+    a, b = _dosyalar(tmp_path, "a.mkv", "b.mkv")
+    u = _Kuyruk()
+    u._on_drop(SimpleNamespace(data=[a]))
+    assert u.secili["video"] == a and u.job_queue == []
+    u._on_drop(SimpleNamespace(data=[a, b]))
+    assert u.girdiler() == ["a.mkv", "b.mkv"]
+
+
+def test_ayni_ciktiyi_yazacak_isler_iki_kez_girmez(tmp_path, mesaj):
+    a, a2, b = _dosyalar(tmp_path, "a.mkv", "a.mp4", "b.mkv")
+    u = _Kuyruk()
+    u._yollari_kuyruga_ekle([a])
+    u._yollari_kuyruga_ekle([a, a2, b])
+    assert u.girdiler() == ["a.mkv", "b.mkv"]
+    assert "2 kayıt atlandı" in mesaj.acilan[-1][1]
+
+
+def test_birlikte_birakilan_altyazi_eslesir(tmp_path, mesaj):
+    v, s = _dosyalar(tmp_path, "film.mkv", "baska_ad.srt")
+    u = _Kuyruk()
+    u._yollari_kuyruga_ekle([s, v])
+    assert u.job_queue[0]["sub_file"] == s
+
+
+def test_ustte_secili_altyazi_toplu_eklemede_uygulanmaz(tmp_path, mesaj):
+    a, b = _dosyalar(tmp_path, "a.mkv", "b.mkv")
+    u = _Kuyruk()
+    u.secili["sub"] = "eski.srt"
+    u._yollari_kuyruga_ekle([a, b])
+    assert [j["sub_file"] for j in u.job_queue] == ["", ""]
+    assert any("uygulanmadı" in m for m in u.loglar)
+
+
+def test_kuyruga_klasor_birakma_ve_desteklenmeyen_dosya(tmp_path, mesaj):
+    _dosyalar(tmp_path, "k/a.mkv", "k/alt/b.mkv", "k/not.txt")
+    txt, = _dosyalar(tmp_path, "x.txt")
+    u = _Kuyruk()
+    u._yollari_kuyruga_ekle([txt])
+    assert u.job_queue == [] and mesaj.acilan[-1][0] == "Video Bulunamadı"
+    u._yollari_kuyruga_ekle([str(tmp_path / "k")])      # alt klasor sorusu: Evet
+    assert u.girdiler() == ["a.mkv", "b.mkv"]
+
+
+def test_calisirken_eklenince_bilgi_verilir(tmp_path, mesaj):
+    u = _Kuyruk()
+    u.current_process = object()
+    u._yollari_kuyruga_ekle(_dosyalar(tmp_path, "a.mkv"))
+    assert u.girdiler() == ["a.mkv"] and mesaj.acilan == []
+    assert any("yeniden basın" in m for m in u.loglar)
+
+
+def test_biten_is_kimligiyle_dusulur():
+    """Tek islik kuyruk bosalir; kuyruktan gelmeyen is baskasini dusurmez."""
+    u = _Kuyruk()
+    a, b = {"n": 1}, {"n": 1}
+    u.job_queue = [a, b]
+    u._pop_finished_job({"n": 1})
+    assert len(u.job_queue) == 2
+    u._pop_finished_job(b)
+    assert len(u.job_queue) == 1 and u.job_queue[0] is a
+    u._pop_finished_job(a)
+    assert u.job_queue == []
