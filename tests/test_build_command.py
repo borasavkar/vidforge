@@ -2066,3 +2066,21 @@ def test_vmaf_yoksa_is_baslamaz():
         u = SimpleNamespace(ffmpeg_hazir=True, _vmaf_var_mi=lambda: var)
         sorun = nv.FFmpegStudioPro._job_sorunu(u, c)
         assert (sorun and sorun[0]) == beklenen
+
+
+# ---------------------------------------------------------------- tam aralik
+@pytest.mark.parametrize("yap", [lambda **k: amd_cfg(**k), lambda **k: tamgpu_cfg(**k)])
+def test_tam_aralik_kaynak_tv_olarak_damgalanmaz(yap):
+    """Yanlis "tv" etiketi goruntuyu 0..255'e gerip uclari kirpiyordu."""
+    tam = ",".join(nv.build_filters(yap(), probes(renk_etiketsiz=True, tam_aralik=True))[0])
+    assert "colorspace=bt709" in tam and "range=" not in tam
+    dar = ",".join(nv.build_filters(yap(), probes(renk_etiketsiz=True))[0])
+    assert "range=tv" in dar
+
+
+@pytest.mark.parametrize("akis,beklenen", [
+    ({"color_range": "pc"}, True), ({"pix_fmt": "yuvj420p"}, True),
+    ({"color_range": "tv", "pix_fmt": "yuv420p"}, False), ({}, False)])
+def test_tam_aralik_tanima(akis, beklenen):
+    u = SimpleNamespace(_ilk_akis=lambda yol, tur: akis)
+    assert nv.FFmpegStudioPro.tam_aralik_mi(u, "x") is beklenen

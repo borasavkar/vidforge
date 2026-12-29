@@ -31,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.6.0"
+SURUM = "2.6.1"
 
 
 def surum_metni():
@@ -1084,6 +1084,19 @@ def tamgpu_hedef_boyut(cfg):
     return (uzun, cift(uzun * 9 / 16))
 
 
+def renk_etiketi_filtresi(probes):
+    """
+    Etiketsiz kaynaga BT.709 damgasi vuran filtre. SAF FONKSIYON.
+
+    "range=tv" TAM ARALIK (pc/yuvj420p) kaynakta YAZILMAZ: setparams degerleri
+    donusturmez, yalnizca etiketi degistirir. OLCULDU (gri merdiven, ffmpeg 9.1):
+    kaynak 4..251 iken tv damgali cikti 0..255'e gerilip iki ucta kirpiliyordu;
+    aralik kaynaktaki gibi birakilinca AV1, H.265, H.264 ve VP9'da ayni kaliyor.
+    """
+    aralik = "" if probes.get("tam_aralik") else ":range=tv"
+    return f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709{aralik}"
+
+
 def build_filters(cfg, probes):
     """
     Video filtre zincirini kurar. SAF FONKSIYON.
@@ -1165,8 +1178,7 @@ def build_filters(cfg, probes):
         # kareye dokunmadigi icin AMF yuzeyini bozmuyor - olculdu). 10-bit
         # cikti + etiketsiz kaynak birlesimi olmadan sahte HDR uretiyordu.
         if probes.get("renk_etiketsiz"):
-            vf_filters.append("setparams=color_primaries=bt709:color_trc=bt709"
-                              ":colorspace=bt709:range=tv")
+            vf_filters.append(renk_etiketi_filtresi(probes))
             notes.append("🎨 Kaynakta renk etiketi yok; çıktı BT.709 olarak "
                          "işaretlendi.")
 
@@ -1233,8 +1245,7 @@ def build_filters(cfg, probes):
     # "-color_* cikis secenekleri" denendi, tam oturmadi (transfer/primaries
     # "unknown" kaliyordu); setparams filtresi ucunu de dogru yaziyor.
     if probes.get("renk_etiketsiz"):
-        vf_filters.append("setparams=color_primaries=bt709:color_trc=bt709"
-                          ":colorspace=bt709:range=tv")
+        vf_filters.append(renk_etiketi_filtresi(probes))
         notes.append("🎨 Kaynakta renk etiketi yok; çıktı BT.709 olarak "
                      "işaretlendi (etiketsiz bırakılırsa oynatıcılar HDR "
                      "sanıp renkleri bozuyor).")
@@ -4487,6 +4498,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     # Kodlamadaki BT.709 damgasi onizlemede de olmali; yoksa
                     # "onizleme = cikti" sozu etiketsiz kaynaklarda bozulur.
                     "renk_etiketsiz": not self.renk_etiketi_var_mi(cfg["input_file"]),
+                    "tam_aralik": self.tam_aralik_mi(cfg["input_file"]),
                 }
                 # Kodlamadaki 12-bit korumasinin aynisi (bkz. run_ffmpeg).
                 if (probes["cuda_frames"] and color_filter_of(cfg)
@@ -4854,6 +4866,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # etiketli say" deniyordu; yalnizca colorspace'i dolu olan
         # dosyalar bu yuzden korumasiz kaliyordu.
         return not any(d in bilinmeyen for d in degerler)
+
+    def tam_aralik_mi(self, filepath):
+        """Kaynak parlakligi 0-255 (tam aralik) mi; bkz. renk_etiketi_filtresi."""
+        v = self._ilk_akis(filepath, "video")
+        return (v.get("color_range") == "pc"
+                or str(v.get("pix_fmt", "")).startswith("yuvj"))
 
     def get_video_pix_fmt(self, filepath):
         """Kaynak videonun piksel formatini dondurur (bulunamazsa '')."""
@@ -5811,6 +5829,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             # Remux'ta kare hic dokunulmadigi icin etiket de aynen kalir.
             "renk_etiketsiz": (False if is_remux
                                else not self.renk_etiketi_var_mi(input_file)),
+            "tam_aralik": self.tam_aralik_mi(input_file),
             "sub_codecs": gomulu_subs,
             "sub_charenc": sub_charenc,
             "sub_needs_transcode": sub_cevrim,
