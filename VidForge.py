@@ -31,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.5.0"
+SURUM = "2.6.0"
 
 
 def surum_metni():
@@ -1242,10 +1242,11 @@ def build_filters(cfg, probes):
     return vf_filters, notes
 
 
-def build_preview_command(cfg, probes, cikti_png, zaman=None):
+def _kodlayiciya_giden_kare(cfg, probes, zaman=None):
     """
-    Tek karelik onizleme komutu. Kodlama komutuyla AYNI filtre zincirini
-    kullanir (build_filters), boylece onizleme ciktiyi temsil eder.
+    Kodlayiciya giden kareyi sistem bellegine cikaran komutun basi (cikti
+    secenekleri haric). Kodlama komutuyla AYNI filtre zincirini kullanir
+    (build_filters); onizleme de CQ arama referansi da bunun ustune kurulur.
     """
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     if cfg.get("hwaccel"):
@@ -1277,8 +1278,13 @@ def build_preview_command(cfg, probes, cikti_png, zaman=None):
             vf = vf + ["hwdownload", f"format={cuda_kare_formati(cfg, probes.get('pix_fmt', ''))}"]
     if vf:
         cmd.extend(["-vf", ",".join(vf)])
-    cmd.extend(["-frames:v", "1", "-y", cikti_png])
     return cmd
+
+
+def build_preview_command(cfg, probes, cikti_png, zaman=None):
+    """Tek karelik onizleme komutu."""
+    return (_kodlayiciya_giden_kare(cfg, probes, zaman)
+            + ["-frames:v", "1", "-y", cikti_png])
 
 
 def build_command(cfg, probes):
@@ -1846,6 +1852,155 @@ def build_remux_command(cfg, probes):
 
 
 # =======================================================
+# VIDEOYA GORE CQ ARAMA (ARSIV)
+# =======================================================
+# CQ_RANGES yalnizca cozunurluge bakar; oysa gereken CQ'yu asil belirleyen
+# goruntunun kendisi. OLCULDU (2026-12-29, av1_amf high_quality, VMAF 96'ya
+# denk gelen QP): 1080p dogal goruntu ~75 iken tablo 96 diyordu; 720p'de ise
+# grenli goruntu ~98, sade grafik ~140 istedi (tablo 118).
+#
+# Yontem: videonun farkli yerlerinden kisa ornekler, kodlayiciya giden haliyle
+# KAYIPSIZ kaydedilir; is icin secilen kodlayici ve ayarlarla farkli CQ'larda
+# kodlanip VMAF ile karsilastirilir. HER ornegin ortalamasi hedefi tutmali:
+# genel ortalama, bozulan zor bir sahneyi kolay sahnelerin arkasina saklar.
+CQ_ARA_ETIKET = "Oto"        # is bitene kadar CQ yerine gorunen deger
+CQ_ARA_HEDEF_VMAF = 96.0     # CQ_RANGES alt uclariyla ayni temel
+CQ_ARA_ORNEK_SN = 2.0
+
+
+class CqAramaHatasi(Exception):
+    """Kullaniciya oldugu gibi gosterilecek CQ arama sonucu/sorunu."""
+
+
+def ornek_konumlari(bas, sure):
+    """
+    Olculecek (baslangic, uzunluk) ornekleri, videoya esit araliklarla yayilmis.
+    10 dakikaya bir ornek (en az 6, en cok 12). Kisa video butun olculur ama
+    yine parca parca: zor bir bolumu ortalamada kaybolmasin.
+    """
+    if sure <= 0:                                  # sure okunamadi
+        return [(bas, 5 * CQ_ARA_ORNEK_SN)]
+    adet = min(12, max(6, int(sure // 600)))
+    if sure <= 1.5 * adet * CQ_ARA_ORNEK_SN:
+        adet = max(1, int(sure // CQ_ARA_ORNEK_SN))
+        return [(bas + i * sure / adet, sure / adet) for i in range(adet)]
+    return [(bas + sure * (i + 0.5) / adet - CQ_ARA_ORNEK_SN / 2, CQ_ARA_ORNEK_SN)
+            for i in range(adet)]
+
+
+def cq_arama_siniri(codec, scale, kaynak_boyut=None):
+    """
+    Aramanin (alt, ust, ilk deneme) CQ'lari. Ust sinir onerilen bandin tepesidir:
+    VMAF karanlik ve duz alanlardaki bantlanmayi az cezalandirir, arsivde
+    yalnizca ona guvenip bandin disina cikilmaz. Altta sinir yok: dosya
+    gereksiz buyuyecekse bunu boyut denetimi yakalar (bkz. _cq_bul).
+    """
+    alt, ust = get_cq_range(codec, scale, kaynak_boyut)
+    return 1, ust, alt
+
+
+def en_yuksek_cq(olc, alt, ust, ilk, hedef=CQ_ARA_HEDEF_VMAF):
+    """
+    olc(cq) puani hedefin altina dusmeyen en yuksek CQ. (cq, puan) dondurur;
+    alt sinir bile yetmezse (None, puan). Puan CQ arttikca duser varsayilir.
+    """
+    hassasiyet = 2 if ust > 63 else 1     # AV1 AMF'nin 0-255 olceginde 1 adim ~0.1 puan
+    gecen = kalan = None                  # (cq, puan)
+    cq = min(max(ilk, alt), ust)
+    while True:
+        puan = olc(cq)
+        if puan >= hedef:
+            gecen = (cq, puan)
+        else:
+            kalan = (cq, puan)
+        if gecen and (gecen[0] >= ust or (kalan and kalan[0] - gecen[0] <= hassasiyet)):
+            return gecen
+        if not gecen and kalan[0] <= alt:
+            return None, kalan[1]
+        if gecen and kalan:
+            # Iki nokta arasinda dogrusal tahmin; uclara yapisip yavaslamasin
+            # diye araligin orta %70'inde tutulur.
+            aralik = kalan[0] - gecen[0]
+            oran = (gecen[1] - hedef) / max(0.01, gecen[1] - kalan[1])
+            cq = gecen[0] + round(aralik * min(0.85, max(0.15, oran)))
+            cq = min(kalan[0] - 1, max(gecen[0] + 1, cq))
+        elif gecen:
+            cq = min(ust, gecen[0] + max(1, (ust - alt) // 4))
+        else:
+            cq = max(alt, kalan[0] - max(1, (ust - alt) // 4))
+
+
+def goruntu_degisiyor_mu(cfg):
+    """Is, kodek disinda da bir sey degistiriyor mu (olcek, kirpma, renk...)."""
+    return bool(cfg["scale"] != "Orijinal" or cfg["use_bwdif"] or cfg["sub_file"]
+                or cfg.get("amf_frc") or color_filter_of(cfg)
+                or parse_time(cfg.get("trim_start")) or parse_time(cfg.get("trim_end")))
+
+
+def cq_referans_bicimi(cfg, kaynak_pix):
+    """Kodlayicinin gorecegi bit derinliginde kayipsiz referansin pix_fmt'i."""
+    if cfg.get("tam_gpu"):
+        on_bit = cuda_download_format(kaynak_pix) != "nv12"
+    else:
+        on_bit = cfg["ten_bit"] and cfg["codec_v"] not in H264_DONANIM_KODEKLERI
+    return "yuv420p10le" if on_bit and not cfg["is_vp9"] else "yuv420p"
+
+
+def build_cq_ref_command(cfg, probes, bas, uzunluk, cikti):
+    """Bir ornegi, kodlayiciya giden haliyle kayipsiz (FFV1) kaydeder."""
+    return (_kodlayiciya_giden_kare(dict(cfg, sub_file=""), probes, bas)
+            + ["-map", "0:V:0", "-t", f"{uzunluk:.3f}", "-c:v", "ffv1", "-level", "3",
+               "-slices", "16", "-pix_fmt", cq_referans_bicimi(cfg, probes.get("pix_fmt", "")),
+               "-y", cikti])
+
+
+def build_cq_encode_command(cfg, probes, referans, cq, cikti):
+    """
+    Referansi isin kendi kodlayici ayarlariyla kodlar. build_command'dan gecer:
+    ayarlar iki yerde yazilsa ilk degisiklikte ayrisir, bulunan CQ gecersiz olur.
+    """
+    bicim = cq_referans_bicimi(cfg, probes.get("pix_fmt", ""))
+    ornek = dict(
+        cfg, input_file=referans, output_file=cikti, cq_val=str(cq), container="mkv",
+        # Goruntu islemleri referansa zaten uygulandi.
+        scale="Orijinal", use_bwdif=False, sub_file="", trim_start="", trim_end="",
+        color_preset="", tam_gpu=False, amf_sr=False, amf_frc=False,
+        ten_bit=bicim == "yuv420p10le", is_pure_cuda=False, hwaccel="",
+        copy_audio=True, ses_temizle=False, meta_title="", meta_artist="",
+        meta_album="", meta_grouping="")
+    cmd, _ = build_command(ornek, {"cuda_frames": False, "pix_fmt": bicim,
+                                   "sub_codecs": [], "audio_copy_ok": True})
+    return cmd[:1] + ["-hide_banner", "-loglevel", "error", "-nostats"] + cmd[1:]
+
+
+def build_vmaf_command(kodlanan, referans, bicim, boyut, log):
+    """VMAF olcumu. log GORELI ad olmali (Windows yolu filtrede kacis ister)."""
+    # Kareler zaman damgasiyla degil SIRAYLA eslenir. crop: av1_amf genisligi
+    # 16'nin katina tamamliyor (854 -> 864), libvmaf ise ayni boyutu istiyor.
+    # setparams: renk etiketi biri etiketli biri etiketsizken farkli kalirsa
+    # ffmpeg araya donusum koyuyor; olculdu, ayni kareler 96.4 yerine 93.9 aldi.
+    ortak = ("setpts=N/25/TB,setparams=color_primaries=bt709:color_trc=bt709"
+             f":colorspace=bt709:range=tv,format={bicim}")
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+            "-i", kodlanan, "-i", referans, "-lavfi",
+            f"[0:V]settb=1/1000,{ortak},crop={boyut[0]}:{boyut[1]}:0:0[k];"
+            f"[1:V]settb=1/1000,{ortak}[r];"
+            f"[k][r]libvmaf=n_threads={os.cpu_count() or 4}:log_fmt=json:log_path={log}",
+            "-f", "null", "-"]
+
+
+def ornek_puanlari(kare_puanlari, kare_sayilari):
+    """Art arda dizili orneklerin ortalama VMAF'lari."""
+    puanlar, i = [], 0
+    for n in kare_sayilari:
+        dilim = kare_puanlari[i:i + n]
+        i += n
+        if dilim:
+            puanlar.append(sum(dilim) / len(dilim))
+    return puanlar
+
+
+# =======================================================
 # VIDEO BIRLESTIRME (YENIDEN KODLAMA YOK)
 # =======================================================
 # ffmpeg'in concat demuxer'i dosyalari uc uca ekler, paketler kopyalanir. Akis
@@ -2160,6 +2315,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         self.output_dir = ctk.StringVar(value="")
         self.ffmpeg_dir = ctk.StringVar(value="")   # kullanicinin elle gosterdigi klasor
         self.name_with_cq = ctk.BooleanVar(value=True)
+        # Tum kodlayici sekmelerinde ORTAK (bkz. _cq_ara_salteri).
+        self.cq_ara = ctk.BooleanVar(value=False)
         self.trim_start = ctk.StringVar(value="")
         self.trim_end = ctk.StringVar(value="")
 
@@ -2684,6 +2841,16 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                          "Fan, uğultu, hışırtıyı siler. Müzikli videoda kullanmayın.",
                          son=True)
 
+    def _cq_ara_salteri(self, kart):
+        """CQ kadraninin altindaki "videoya gore bul" salteri."""
+        ctk.CTkCheckBox(kart, text="Videoya göre bul (arşiv)", variable=self.cq_ara,
+                        command=self._refresh_all_cq_displays
+                        ).pack(anchor="w", padx=15, pady=(0, 2))
+        ctk.CTkLabel(kart, text="Dönüştürmeden önce kısa örneklerle kaliteyi ölçer,\n"
+                                "koruyan en yüksek değeri seçer. Ek süre alır.",
+                     font=("Arial", 10, "italic"), text_color="gray",
+                     justify="left", anchor="w").pack(anchor="w", padx=15, pady=(0, 10))
+
     def _create_nvenc_card(self, parent, tab_vars, title, on_cq_change):
         """Preset + CQ slider karti. (lbl_title, lbl_status, slider) dondurur."""
         card = self.create_card(parent, title)
@@ -2699,7 +2866,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         slider = ctk.CTkSlider(card, from_=0, to=51, number_of_steps=51,
                                variable=tab_vars["cq"], command=on_cq_change)
-        slider.pack(fill="x", padx=15, pady=(0, 15))
+        slider.pack(fill="x", padx=15, pady=(0, 10))
+        self._cq_ara_salteri(card)
         return lbl_title, lbl_status, slider
 
     def _add_toggle(self, parent, text, variable, aciklama, son=False):
@@ -2936,6 +3104,13 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             tab_vars["cq"].set(v)
             slider_cq.set(v)
 
+        ara = self.cq_ara.get()
+        slider_cq.configure(state="disabled" if ara else "normal")
+        if ara:
+            lbl_cq_title.configure(text=f"{label_prefix}: otomatik")
+            lbl_cq_status.configure(text="🎯 Her video için ölçülerek bulunacak",
+                                    text_color="#00FF00")
+            return
         lbl_cq_title.configure(text=f"{label_prefix}: {v}")
 
         # Bandin neye gore secildigini yaz: "Orijinal"de sayilar kaynaga gore
@@ -3035,7 +3210,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         lbl_cq_status.pack(anchor="w", padx=15, pady=(0, 5))
 
         slider_cq = ctk.CTkSlider(card_vp9, from_=0, to=63, number_of_steps=63, variable=tab_vars["cq"], command=on_cq_change_vp9)
-        slider_cq.pack(fill="x", padx=15, pady=(0, 15))
+        slider_cq.pack(fill="x", padx=15, pady=(0, 10))
+        self._cq_ara_salteri(card_vp9)
 
         col_right = ctk.CTkFrame(main_grid, fg_color="transparent")
         col_right.grid(row=0, column=1, sticky="nsew", padx=5)
@@ -3205,6 +3381,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                      text=f"* Bu kodlayıcının QP ölçeği 0-{tavan}. Düşük = büyük dosya.",
                      font=("Arial", 10, "italic"), text_color="gray",
                      anchor="w").pack(anchor="w", padx=15, pady=(0, 10))
+        self._cq_ara_salteri(card_amf)
 
         col_right = ctk.CTkFrame(main_grid, fg_color="transparent")
         col_right.grid(row=0, column=1, sticky="nsew", padx=5)
@@ -3379,6 +3556,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         lbl_olcek = ctk.CTkLabel(card_amf, text="", font=("Arial", 10, "italic"),
                                  text_color="gray", anchor="w")
         lbl_olcek.pack(anchor="w", padx=15, pady=(0, 10))
+        self._cq_ara_salteri(card_amf)
 
         col_right = ctk.CTkFrame(main_grid, fg_color="transparent")
         col_right.grid(row=0, column=1, sticky="nsew", padx=5)
@@ -3878,19 +4056,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     return None
                 self._thread_safe_log(f"📦 Hazırlık {i}/{len(dosyalar)}: {os.path.basename(yol)}")
                 ara = os.path.join(gecici, f"{i:04d}.mkv")
-                cmd = build_join_prep_command(yol, ara, kodek)
-                cmd[0] = FFMPEG_BIN
-                # stdin acik: iptal 'q' gonderir (bkz. _graceful_stop)
-                self.current_process = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                    errors="replace", creationflags=PENCERESIZ)
-                cikti = self.current_process.stdout.read()
-                kod = self.current_process.wait()
-                try:
-                    self.current_process.stdin.close()
-                except OSError:
-                    pass        # iptalde gonderilen 'q' bitmis surece yazilamaz
+                kod, cikti = self._yardimci_ffmpeg(build_join_prep_command(yol, ara, kodek))
                 if self.stop_requested:
                     return None
                 if kod != 0:
@@ -4857,6 +5023,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             "son_altyazi_klasoru": self.last_sub_dir,
             "ffmpeg_klasoru": self.ffmpeg_dir.get(),
             "ada_cq_ekle": self.name_with_cq.get(),
+            "cq_videoya_gore": self.cq_ara.get(),
             "renk_profili": self.color_preset.get(),
             "parlaklik": self.val_brightness.get(),
             "kontrast": self.val_contrast.get(),
@@ -4913,6 +5080,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             self.ffmpeg_dir.set(ffmpeg_kl)
             resolve_tools(ffmpeg_kl)
         ata(self.name_with_cq, data.get("ada_cq_ekle"))
+        ata(self.cq_ara, data.get("cq_videoya_gore"), [True, False])
         ata(self.color_preset, data.get("renk_profili"),
             ["Varsayılan (Devre Dışı)", "Karanlık Video Kurtarma", "Özel Ayarlar"])
         for var, anahtar in ((self.val_brightness, "parlaklik"), (self.val_contrast, "kontrast"),
@@ -5234,6 +5402,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         if input_file is not None and not is_remux:
             cfg.update(self._dosyaya_ozel_otomatikler(cfg, tab_vars))
 
+        if self.cq_ara.get() and not is_remux:
+            cfg["cq_ara"] = True
+            cfg["cq_val"] = CQ_ARA_ETIKET      # gercek deger _cq_bul'da konur
+
         cfg["output_file"] = self._build_output_path(cfg)
         return cfg
 
@@ -5352,7 +5524,26 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         bas, son = parse_time(cfg.get("trim_start")), parse_time(cfg.get("trim_end"))
         if bas and son and son <= bas:
             return ("Hata", "Kırpma bitişi başlangıçtan sonra olmalı.")
+        if cfg.get("cq_ara") and not self._vmaf_var_mi():
+            return ("Kalite Ölçülemiyor",
+                    "Seçili FFmpeg'de kalite ölçümü (libvmaf) yok; 'Videoya göre "
+                    "bul' bu FFmpeg ile çalışmaz.\n\nŞalteri kapatın ya da "
+                    "libvmaf içeren bir FFmpeg gösterin.")
         return None
+
+    def _vmaf_var_mi(self):
+        """Kullanilan ffmpeg'de libvmaf filtresi var mi (onbellekli)."""
+        if getattr(self, "_vmaf_onbellek", (None, False))[0] != FFMPEG_BIN:
+            try:
+                sonuc = subprocess.run(
+                    [FFMPEG_BIN, "-hide_banner", "-h", "filter=libvmaf"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    errors="replace", timeout=30, creationflags=PENCERESIZ)
+                var = "log_path" in sonuc.stdout
+            except Exception:
+                return False
+            self._vmaf_onbellek = (FFMPEG_BIN, var)
+        return self._vmaf_onbellek[1]
 
     def _sub_kodlama_uyar(self, cfg):
         """
@@ -5631,8 +5822,168 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                               else self.get_audio_bitrate(input_file)),
         }
 
+        if cfg.get("cq_ara"):
+            cq = self._cq_bul(cfg, probes, total_duration)
+            if cq is None:
+                return None
+            # YERINDE degisir: kuyruk isi kimligiyle dusuruyor, hata dokumu ve
+            # bitis mesaji da gercek degeri gostermeli.
+            cfg["cq_val"] = str(cq)
+
         cmd, notes = build_command(cfg, probes)
         return cmd, notes, total_duration
+
+    def _yardimci_ffmpeg(self, cmd, cwd=None):
+        """
+        WORKER THREAD. Asil kodlama disindaki bir ffmpeg'i calistirir; Pause ve
+        iptal dugmeleri ona da islesin diye current_process'e koyar.
+        (cikis_kodu, cikti) dondurur.
+        """
+        cmd = [FFMPEG_BIN] + cmd[1:]
+        # stdin acik: iptal 'q' gonderir (bkz. _graceful_stop)
+        surec = self.current_process = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace", creationflags=PENCERESIZ, cwd=cwd)
+        cikti = surec.stdout.read()
+        kod = surec.wait()
+        try:
+            surec.stdin.close()
+        except OSError:
+            pass        # iptalde gonderilen 'q' bitmis surece yazilamaz
+        return kod, cikti
+
+    def _kaynak_video_bayti(self, yol, ornekler):
+        """Orneklerin kaynakta kapladigi video baytlari; okunamazsa 0."""
+        toplam = 0
+        try:
+            bas0 = float((self._probe_bilgi(yol) or {}).get("format", {}).get("start_time") or 0)
+            for bas, uzunluk in ornekler:
+                bas += bas0         # "-ss" dosyanin basina gore, pts mutlak
+                sonuc = subprocess.run(
+                    [FFPROBE_BIN, "-v", "error", "-select_streams", "V:0",
+                     "-read_intervals", f"{bas:.3f}%{bas + uzunluk + 1:.3f}",
+                     "-show_entries", "packet=pts_time,size", "-of", "json", yol],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                    errors="replace", timeout=120, creationflags=PENCERESIZ)
+                for paket in json.loads(sonuc.stdout or "{}").get("packets", []):
+                    if bas <= float(paket.get("pts_time", -1)) < bas + uzunluk:
+                        toplam += int(paket["size"])
+        except Exception:
+            return 0
+        return toplam
+
+    def _cq_bul(self, cfg, probes, sure):
+        """
+        WORKER THREAD. Bu videoda VMAF hedefini koruyan en yuksek CQ. Kullanici
+        durdurduysa None; bulunamazsa ya da dosya kuculmeyecekse CqAramaHatasi.
+        """
+        kaynak = cfg["input_file"]
+        kodek = "libvpx-vp9" if cfg["is_vp9"] else cfg["codec_v"]
+        boyut = self.get_video_resolution(kaynak)
+        alt, ust, ilk = cq_arama_siniri(kodek, cfg["scale"], boyut if all(boyut) else None)
+        ornekler = ornek_konumlari(parse_time(cfg.get("trim_start")) or 0.0, sure)
+        bicim = cq_referans_bicimi(cfg, probes.get("pix_fmt", ""))
+        self._thread_safe_eta("CQ aranıyor…")
+        self._thread_safe_log(f"🎯 Bu video için en uygun CQ aranıyor ({len(ornekler)} örnek)...")
+
+        def calistir(cmd, is_adi):
+            kod, cikti = self._yardimci_ffmpeg(cmd, cwd=gecici)
+            if kod != 0 and not self.stop_requested:
+                raise CqAramaHatasi(f"{is_adi} başarısız oldu:\n{cikti.strip()[-500:]}")
+            return not self.stop_requested
+
+        class Durduruldu(Exception):
+            pass
+
+        gecici = tempfile.mkdtemp(prefix="vidforge_gecici_",
+                                  dir=os.path.dirname(os.path.abspath(cfg["output_file"])))
+        try:
+            # --- KAYIPSIZ REFERANS ---
+            kareler, kullanilan, dosyalar = [], [], []
+            for i, (bas, uzunluk) in enumerate(ornekler):
+                ad = f"ornek{i}.mkv"
+                if not calistir(build_cq_ref_command(cfg, probes, bas, uzunluk, ad),
+                                "Örnek alma"):
+                    return None
+                n = self._kare_sayisi(os.path.join(gecici, ad))
+                if n:
+                    kareler.append(n)
+                    kullanilan.append((bas, uzunluk))
+                    dosyalar.append(ad)
+            if not dosyalar:
+                raise CqAramaHatasi("Videodan ölçülebilir örnek alınamadı.")
+            # Tek dosyada toplanir: her CQ'da ornek basina ayri kodlayici acmak
+            # (olculdu, acilis ~1.7 sn) aramayi ornek sayisi kadar uzatirdi.
+            with open(os.path.join(gecici, "liste.txt"), "w", encoding="utf-8") as f:
+                f.write(birlestirme_listesi([os.path.join(gecici, a) for a in dosyalar]))
+            if not calistir(["ffmpeg", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                             "-i", "liste.txt", "-c", "copy", "-y", "ref.mkv"],
+                            "Örnekleri toplama"):
+                return None
+            for ad in dosyalar:
+                os.remove(os.path.join(gecici, ad))
+            ref_boyut = self.get_video_resolution(os.path.join(gecici, "ref.mkv"))
+
+            # --- ARAMA ---
+            baytlar = {}
+
+            def olc(cq):
+                if not (calistir(build_cq_encode_command(cfg, probes, "ref.mkv", cq, "o.mkv"),
+                                 f"CQ {cq} denemesi")
+                        and calistir(build_vmaf_command("o.mkv", "ref.mkv", bicim,
+                                                        ref_boyut, "vmaf.json"),
+                                     "Kalite ölçümü")):
+                    raise Durduruldu
+                with open(os.path.join(gecici, "vmaf.json"), encoding="utf-8") as f:
+                    puanlar = [k["metrics"]["vmaf"] for k in json.load(f)["frames"]]
+                if len(puanlar) != sum(kareler):
+                    raise CqAramaHatasi("Kalite ölçümü güvenilir değil: örnek ile "
+                                        "kodlanan kare sayısı tutmuyor "
+                                        f"({sum(kareler)} / {len(puanlar)}).")
+                baytlar[cq] = os.path.getsize(os.path.join(gecici, "o.mkv"))
+                puan = min(ornek_puanlari(puanlar, kareler))
+                self._thread_safe_log(f"   CQ {cq}: kalite {puan:.1f} (en zor örnekte)")
+                return puan
+
+            try:
+                cq, puan = en_yuksek_cq(olc, alt, ust, ilk)
+            except Durduruldu:
+                return None
+        finally:
+            shutil.rmtree(gecici, ignore_errors=True)
+            self._thread_safe_eta("")
+
+        if cq is None:
+            raise CqAramaHatasi(
+                f"Bu videoda hedef kalite tutturulamadı (CQ {alt} bile {puan:.1f}, "
+                f"hedef {CQ_ARA_HEDEF_VMAF:.0f}). Video dönüştürülmedi.\n\n"
+                "Kaynağı olduğu gibi saklayın ya da 'Videoya göre bul' şalterini "
+                "kapatıp değeri elle seçin.")
+        kaynak_bayt = self._kaynak_video_bayti(kaynak, kullanilan)
+        oran = baytlar[cq] / kaynak_bayt if kaynak_bayt else None
+        if oran is not None and oran >= 1 and not goruntu_degisiyor_mu(cfg):
+            raise CqAramaHatasi(
+                "Bu video kalitesi korunarak küçültülemiyor: örneklerde yeni "
+                f"görüntünün boyutu kaynağa göre %{oran * 100:.0f} çıktı. Video dönüştürülmedi.\n\n"
+                "Arşiv için kaynağı olduğu gibi saklayın. Yine de dönüştürmek "
+                "isterseniz 'Videoya göre bul' şalterini kapatın.")
+        self._thread_safe_log(
+            f"✅ Seçilen CQ: {cq} (kalite {puan:.1f}, hedef {CQ_ARA_HEDEF_VMAF:.0f})"
+            + (f"; örneklerde görüntü boyutu kaynağa göre %{oran * 100:.0f}" if oran else ""))
+        return cq
+
+    def _kare_sayisi(self, yol):
+        """Dosyadaki video paketi (FFV1'de kare) sayisi; okunamazsa 0."""
+        try:
+            sonuc = subprocess.run(
+                [FFPROBE_BIN, "-v", "error", "-select_streams", "V:0", "-count_packets",
+                 "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", yol],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                timeout=120, creationflags=PENCERESIZ)
+            return int(sonuc.stdout.strip().strip(",") or 0)
+        except Exception:
+            return 0
 
     def run_ffmpeg(self, cfg, son_is=True):
         """
@@ -5651,13 +6002,13 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 join_gecici = tempfile.mkdtemp(
                     prefix="vidforge_gecici_", dir=os.path.dirname(os.path.abspath(output_file)))
                 hazir = self._birlestirmeyi_hazirla(cfg, join_gecici)
-                if hazir is None or self.stop_requested:
-                    self._thread_safe_log("⚠️ İŞLEM KULLANICI TARAFINDAN İPTAL EDİLDİ.")
-                    self._thread_safe_progress(0.0)
-                    return
-                cmd, notes, total_duration = hazir
             else:
-                cmd, notes, total_duration = self._kodlama_komutu(cfg)
+                hazir = self._kodlama_komutu(cfg)
+            if hazir is None or self.stop_requested:
+                self._thread_safe_log("⚠️ İŞLEM KULLANICI TARAFINDAN İPTAL EDİLDİ.")
+                self._thread_safe_progress(0.0)
+                return
+            cmd, notes, total_duration = hazir
             for note in notes:
                 self._thread_safe_log(note)
 
@@ -5776,7 +6127,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                         self._thread_safe_log(f"Klasör açılamadı: {hata}")
                     bitis_sesi()
 
-                    self.after(0, messagebox.showinfo, "Başarılı", f"Arşivleme tamamlandı!\n\nDosya:\n{os.path.basename(output_file)}")
+                    secilen = f"\n\nSeçilen CQ: {cfg['cq_val']}" if cfg.get("cq_ara") else ""
+                    self.after(0, messagebox.showinfo, "Başarılı", f"Arşivleme tamamlandı!\n\nDosya:\n{os.path.basename(output_file)}{secilen}")
             else:
                 self._thread_safe_log("=" * 60)
                 self._thread_safe_log(f"❌ KRİTİK HATA OLUŞTU (çıkış kodu: {self.current_process.returncode})")
@@ -5808,6 +6160,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         except BirlestirmeHatasi as e:
             self._thread_safe_log(f"❌ Birleştirilemedi: {e}")
             self.after(0, messagebox.showerror, "Birleştirilemedi", str(e))
+        except CqAramaHatasi as e:
+            self._thread_safe_log(f"⚠️ {os.path.basename(cfg['input_file'])}: {e}")
+            self.after(0, messagebox.showwarning, "Video Dönüştürülmedi",
+                       f"{os.path.basename(cfg['input_file'])}\n\n{e}")
         except Exception as e:
             self._thread_safe_log(f"❌ BEKLENMEYEN HATA: {str(e)}")
         finally:

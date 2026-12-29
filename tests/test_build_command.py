@@ -1983,3 +1983,86 @@ def test_birlestirme_isi_denetimi(tmp_path):
     u._birlestirme_ozeti = lambda y: nv.birlestirme_ozeti(
         _bilgi(video={"height": 480 if y == b else 720}))
     assert "2. b.mkv: çözünürlük farklı" in u._join_sorunu(c)[1]
+
+
+# ---------------------------------------------------------------- videoya gore CQ
+@pytest.mark.parametrize("gercek", [1, 2, 40, 96, 117, 137, 138])
+def test_cq_aramasi_hedefi_tutan_en_yuksek_degeri_bulur(gercek):
+    denenen = []
+
+    def olc(cq):
+        denenen.append(cq)
+        return 96.0 + (gercek - cq) * 0.1
+    cq, puan = nv.en_yuksek_cq(olc, 1, 138, 96)
+    assert gercek - 1 <= cq <= gercek and puan >= 96.0
+    assert len(denenen) == len(set(denenen)) <= 9      # her deneme bir kodlama
+
+
+def test_cq_aramasi_kucuk_olcekte_tam_degeri_bulur():
+    for gercek in range(1, 33):
+        cq, _ = nv.en_yuksek_cq(lambda c: 96.0 + (gercek - c) * 0.9, 1, 32, 27)
+        assert cq == gercek
+
+
+def test_cq_aramasi_ust_siniri_asmaz_ve_tutmayani_bildirir():
+    assert nv.en_yuksek_cq(lambda c: 99.0, 1, 138, 96) == (138, 99.0)
+    assert nv.en_yuksek_cq(lambda c: 80.0, 1, 138, 96) == (None, 80.0)
+
+
+@pytest.mark.parametrize("sure,adet", [(7200, 12), (1200, 6), (60, 6), (12, 6), (1, 1)])
+def test_ornekler_videonun_icinde_kalir(sure, adet):
+    o = nv.ornek_konumlari(30, sure)
+    assert len(o) == adet
+    assert o[0][0] >= 30 and o[-1][0] + o[-1][1] <= 30 + sure + 1e-6
+    assert all(a[0] + a[1] <= b[0] + 1e-6 for a, b in zip(o, o[1:]))
+
+
+def test_ornek_puanlari_zor_sahneyi_ayri_tutar():
+    assert nv.ornek_puanlari([99] * 4 + [90] * 2, [4, 2]) == [99, 90]
+
+
+def test_cq_deneme_kodlamasi_isin_ayarlarini_kullanir():
+    """Bulunan CQ ancak ayni kodlayici ayarlariyla gecerlidir."""
+    c = amd_cfg(codec_v="av1_amf", amf_quality="high_quality", amf_bf=True, use_long_gop=True,
+                scale="720p", use_bwdif=True, trim_start="5", ses_temizle=True)
+    p = probes(renk_etiketsiz=True)
+    cmd = nv.build_cq_encode_command(c, p, "ref.mkv", 77, "o.mkv")
+    asil, _ = nv.build_command(dict(c, cq_val="77"), p)
+    for bayrak in ("-c:v", "-rc", "-qp_i", "-qp_p", "-qp_b", "-quality", "-bf", "-g", "-pix_fmt"):
+        assert val_of(cmd, bayrak) == val_of(asil, bayrak), bayrak
+    # Goruntu islemleri referansta uygulandi, ikinci kez uygulanmamali.
+    assert vf_of(cmd) is None and "-ss" not in cmd and "-af" not in cmd
+    assert val_of(cmd, "-i") == "ref.mkv" and cmd[-1] == "o.mkv"
+
+
+def test_cq_referansi_kodlayiciya_giden_goruntudur():
+    c = amd_cfg(scale="720p", use_bwdif=True)
+    ref = nv.build_cq_ref_command(c, probes(), 12.5, 2.0, "r.mkv")
+    assert vf_of(ref) == vf_of(nv.build_command(c, probes())[0])
+    assert val_of(ref, "-ss") == "12.500" and val_of(ref, "-c:v") == "ffv1"
+
+
+@pytest.mark.parametrize("ek,kaynak,beklenen", [
+    (dict(codec_v="av1_amf"), "yuv420p", "yuv420p10le"),
+    (dict(codec_v="h264_amf"), "yuv420p10le", "yuv420p"),
+    (dict(codec_v="av1_amf", ten_bit=False), "yuv420p10le", "yuv420p"),
+    (dict(codec_v="av1_amf", ten_bit=False, tam_gpu=True), "yuv420p10le", "yuv420p10le"),
+    (dict(codec_v="libvpx-vp9", is_vp9=True), "yuv420p10le", "yuv420p"),
+])
+def test_cq_referans_bit_derinligi(ek, kaynak, beklenen):
+    assert nv.cq_referans_bicimi(amd_cfg(**ek), kaynak) == beklenen
+
+
+def test_goruntu_degisikligi_taninir():
+    assert not nv.goruntu_degisiyor_mu(amd_cfg())
+    for ek in (dict(scale="720p"), dict(use_bwdif=True), dict(trim_end="10"),
+               dict(sub_file="a.srt"), dict(color_preset="Karanlık Video Kurtarma")):
+        assert nv.goruntu_degisiyor_mu(amd_cfg(**ek)), ek
+
+
+def test_vmaf_yoksa_is_baslamaz():
+    c = amd_cfg(input_file=os.path.abspath(__file__), output_dir="", is_remux=False, cq_ara=True)
+    for var, beklenen in ((True, None), (False, "Kalite Ölçülemiyor")):
+        u = SimpleNamespace(ffmpeg_hazir=True, _vmaf_var_mi=lambda: var)
+        sorun = nv.FFmpegStudioPro._job_sorunu(u, c)
+        assert (sorun and sorun[0]) == beklenen
