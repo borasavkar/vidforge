@@ -1684,7 +1684,8 @@ class _Kuyruk:
                 "_calisirken_eklendi_notu", "_yollari_kuyruga_ekle",
                 "_videolari_kuyruga_ekle", "_klasordeki_videolar",
                 "_alt_klasorde_video_var_mi", "_alt_klasor_sor",
-                "_eslesen_altyazi", "_pop_finished_job"):
+                "_eslesen_altyazi", "_pop_finished_job", "_join_sekmesinde",
+                "join_ekle", "join_tasi", "join_cikar", "_join_sorunu"):
         locals()[_ad] = getattr(nv.FFmpegStudioPro, _ad)
     del _ad
 
@@ -1817,3 +1818,168 @@ def test_biten_is_kimligiyle_dusulur():
     assert len(u.job_queue) == 1 and u.job_queue[0] is a
     u._pop_finished_job(a)
     assert u.job_queue == []
+
+
+# ---------------------------------------------------------------- birlestirme
+def _dokum(baytlar):
+    """Baytlari ffprobe'un -show_data bicimiyle yazar."""
+    satirlar = [""]
+    for i in range(0, len(baytlar), 16):
+        p = baytlar[i:i + 16].hex()
+        satirlar.append("%08x: %-40s %s" % (
+            i, " ".join(p[j:j + 4] for j in range(0, len(p), 4)), ": abcd ef01 metin"))
+    return "\n".join(satirlar) + "\n"
+
+
+def _hvcc(*birimler):
+    """(tur, veri) birimlerinden hvcC uretir."""
+    ed = bytes([1]) + bytes(21) + bytes([len(birimler)])
+    for tur, veri in birimler:
+        ed += bytes([tur, 0, 1]) + len(veri).to_bytes(2, "big") + veri
+    return ed
+
+
+def _bilgi(video=None, ses=None, sira="va", sure="10.0", bicim="matroska,webm", ek=()):
+    v = {"codec_type": "video", "codec_name": "hevc", "width": 1280, "height": 720,
+         "pix_fmt": "yuv420p", "time_base": "1/1000", "avg_frame_rate": "25/1",
+         "sample_aspect_ratio": "1:1",
+         "extradata": _dokum(_hvcc((32, b"vps"), (33, b"sps"), (34, b"pps")))}
+    s = {"codec_type": "audio", "codec_name": "aac", "profile": "LC",
+         "sample_rate": "48000", "channels": 2, "time_base": "1/1000"}
+    v.update(video or {})
+    s.update(ses or {})
+    akis = {"v": v, "a": s}
+    return {"streams": [akis[c] for c in sira] + list(ek),
+            "format": {"duration": sure, "format_name": bicim}}
+
+
+def _karar(*bilgiler):
+    return nv.birlestirme_karari([nv.birlestirme_ozeti(b) for b in bilgiler])
+
+
+def test_extradata_dokumu_geri_okunur():
+    ed = bytes(range(37))
+    assert nv._extradata_bayt({"extradata": _dokum(ed)}) == ed
+    assert nv._extradata_bayt({}) == b""
+
+
+def test_ayni_dosyalar_dogrudan_birlesir():
+    assert _karar(_bilgi(), _bilgi()) == (nv.BIRLESTIR_DOGRUDAN, [], [])
+
+
+@pytest.mark.parametrize("fark", [
+    dict(video={"codec_name": "h264"}), dict(video={"height": 480}),
+    dict(video={"pix_fmt": "yuv420p10le"}), dict(video={"sample_aspect_ratio": "4:3"}),
+    dict(video={"side_data_list": [{"rotation": -90}]}),
+    dict(ses={"codec_name": "mp3"}), dict(ses={"sample_rate": "44100"}),
+    dict(ses={"channels": 1}), dict(ses={"profile": "HE-AAC"}),
+    dict(sira="v"), dict(sira="vaa"),
+])
+def test_uyumsuz_dosya_engellenir(fark):
+    karar, nedenler, _ = _karar(_bilgi(), _bilgi(), _bilgi(**fark))
+    assert karar == nv.BIRLESTIR_ENGEL
+    assert {i for i, _ in nedenler} == {2}      # sorumlu dosya dogru gosterilir
+
+
+@pytest.mark.parametrize("fark", [
+    dict(video={"time_base": "1/12800"}), dict(ses={"time_base": "1/48000"}),
+    dict(sira="av"), dict(bicim="avi"),
+    dict(ek=[{"codec_type": "video", "codec_name": "mjpeg",
+              "disposition": {"attached_pic": 1}}]),
+    dict(video={"extradata": _dokum(_hvcc((32, b"vps"), (33, b"BASKA"), (34, b"pps")))}),
+])
+def test_ic_duzeni_farkli_dosya_hazirlik_ister(fark):
+    assert _karar(_bilgi(), _bilgi(**fark))[0] == nv.BIRLESTIR_HAZIRLIK
+
+
+def test_hevc_sei_farki_onemsiz():
+    """x265 ayar metnini SEI'ye yazar; CRF farki dosyalari uyumsuz yapmaz."""
+    def b(sei):
+        return _bilgi(video={"extradata": _dokum(_hvcc(
+            (32, b"vps"), (33, b"sps"), (34, b"pps"), (39, sei)))})
+    assert _karar(b(b"crf=28"), b(b"crf=30"))[0] == nv.BIRLESTIR_DOGRUDAN
+
+
+def test_mpeg4_ayari_farkliysa_engellenir():
+    a, b = ({"codec_name": "mpeg4", "extradata": _dokum(x)} for x in (b"bir", b"iki"))
+    assert _karar(_bilgi(video=a), _bilgi(video=b))[0] == nv.BIRLESTIR_ENGEL
+    assert _karar(_bilgi(video=a), _bilgi(video=a))[0] == nv.BIRLESTIR_DOGRUDAN
+
+
+def test_okunamayan_dosya_ve_notlar():
+    assert _karar(_bilgi(), {})[:2] == (nv.BIRLESTIR_ENGEL, [(1, "video akışı okunamadı")])
+    notlar = _karar(_bilgi(), _bilgi(video={"avg_frame_rate": "30/1"}))[2]
+    assert len(notlar) == 1 and "kare hız" in notlar[0]
+
+
+def test_birlestirme_listesi_kesme_isaretini_kacirir():
+    metin = nv.birlestirme_listesi([os.path.join(os.sep, "v", "it's.mkv")])
+    assert metin.startswith("ffconcat version 1.0\n")
+    assert "it'\\''s.mkv'" in metin and "\\v" not in metin
+
+
+def test_birlestirme_komutu_kodlama_yapmaz():
+    c = {"container": "mp4", "output_file": "c.mp4"}
+    cmd = nv.build_join_command(c, "l.txt", "hevc")
+    assert cmd[cmd.index("-c") + 1] == "copy" and "hvc1" in cmd
+    # -xerror zararsiz DTS duzeltmesinde saglam MP4 birlestirmesini durduruyor
+    assert "-xerror" not in cmd
+    assert "hvc1" not in nv.build_join_command(dict(c, container="mkv"), "l.txt", "hevc")
+    assert "hevc_mp4toannexb" in nv.build_join_prep_command("a", "b", "hevc")
+    assert "-bsf:v" not in nv.build_join_prep_command("a", "b", "h264")
+
+
+def test_dogal_sira():
+    adlar = ["Bölüm 10.mkv", "bölüm 2.mkv", "2.mkv", "a.mkv", "Bölüm 1.mkv"]
+    assert sorted(adlar, key=nv.dogal_sira) == [
+        "2.mkv", "a.mkv", "Bölüm 1.mkv", "bölüm 2.mkv", "Bölüm 10.mkv"]
+
+
+class _Birlestirme(_Kuyruk):
+    def __init__(self, dosyalar=()):
+        super().__init__(supports_subs=False)
+        self.tabs["S"]["is_join"] = True
+        self.join_files, self.isaretli = list(dosyalar), ()
+        self.lst_join = SimpleNamespace(curselection=lambda: self.isaretli,
+                                        see=lambda i: None)
+
+    def _join_goster(self, secili=()):
+        self.isaretli = tuple(secili)
+
+
+def test_birlestirme_sekmesinde_birakilanlar_listeye_girer(tmp_path, mesaj):
+    yollar = _dosyalar(tmp_path, "b10.mkv", "b2.mkv")
+    u = _Birlestirme()
+    u._on_drop(SimpleNamespace(data=yollar[:1]))            # tek dosya da listeye
+    u._on_drop_kuyruk(SimpleNamespace(data=yollar))
+    assert [os.path.basename(y) for y in u.join_files] == ["b10.mkv", "b2.mkv", "b10.mkv"]
+    assert u.job_queue == [] and u.secili["video"] == ""
+
+
+def test_listede_tasima_ve_cikarma():
+    u = _Birlestirme("abcd")
+    u.isaretli = (1, 2)
+    u.join_tasi(-1)
+    assert u.join_files == list("bcad") and u.isaretli == (0, 1)
+    u.join_tasi(-1)                                         # basta: degismez
+    assert u.join_files == list("bcad")
+    u.join_tasi(1)
+    assert u.join_files == list("abcd") and u.isaretli == (1, 2)
+    u.join_cikar()
+    assert u.join_files == list("ad")
+
+
+def test_birlestirme_isi_denetimi(tmp_path):
+    a, b = _dosyalar(tmp_path, "a.mkv", "b.mkv")
+    u = _Birlestirme()
+    u._birlestirme_ozeti = lambda y: nv.birlestirme_ozeti(_bilgi())
+    u._join_nedenleri = nv.FFmpegStudioPro._join_nedenleri
+    c = {"join_files": [a, b], "output_dir": "", "container": "mkv",
+         "output_file": str(tmp_path / "a_Birlesik.mkv")}
+    assert u._join_sorunu(c) is None
+    assert u._join_sorunu(dict(c, join_files=[a]))[0] == "Video Eksik"
+    assert u._join_sorunu(dict(c, output_file=b))[0] == "Çıktı Kaynakla Aynı"
+    assert u._join_sorunu(dict(c, trim_start="10"))[0].startswith("Kırpma")
+    u._birlestirme_ozeti = lambda y: nv.birlestirme_ozeti(
+        _bilgi(video={"height": 480 if y == b else 720}))
+    assert "2. b.mkv: çözünürlük farklı" in u._join_sorunu(c)[1]

@@ -14,6 +14,7 @@ except ImportError:            # Windows disi
 import time
 import shutil
 import json
+import re
 import tempfile
 
 # Alt surecler pencere acmasin. 14 ayri yerde tekrar ediliyordu; tek
@@ -30,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.4.0"
+SURUM = "2.5.0"
 
 
 def surum_metni():
@@ -528,8 +529,8 @@ KUTU_GENISLIK = 270
 VARSAYILAN_SEKME = "⚡ SAF CUDA"
 
 # Markadan bagimsiz sekmeler: donanim olmasa da calisirlar, HIC gizlenmezler.
-# (VP9 tamamen CPU'da kodlar; sadece-altyazi hic kodlama yapmaz.)
-DONANIMSIZ_SEKMELER = ("VP9 (Google VOD)", "💬 SADECE ALTYAZI")
+# (VP9 tamamen CPU'da kodlar; sadece-altyazi ve birlestirme hic kodlama yapmaz.)
+DONANIMSIZ_SEKMELER = ("VP9 (Google VOD)", "💬 SADECE ALTYAZI", "🔗 Birleştir")
 
 # Algilama denemesinin kare boyutu. 256x256 KULLANILAMAZ: olculdu, hevc_amf ve
 # av1_amf o boyutta "encoder->Init() failed with error 5" veriyor ve calisan
@@ -1844,6 +1845,225 @@ def build_remux_command(cfg, probes):
     return cmd, notes
 
 
+# =======================================================
+# VIDEO BIRLESTIRME (YENIDEN KODLAMA YOK)
+# =======================================================
+# ffmpeg'in concat demuxer'i dosyalari uc uca ekler, paketler kopyalanir. Akis
+# ozellikleri tutmazsa ffmpeg cogu zaman HATA VERMEZ, bozuk dosya uretip 0 ile
+# cikar. OLCULDU (2026-12-29, ffmpeg 9.1; ciktinin her karesi kaynagin
+# karesiyle framemd5 ile karsilastirildi):
+#
+#   ikinci dosyanin farki           dogrudan        once MKV'ye kopyalanarak
+#   ayni ayarlar                    tam             -
+#   H.264, farkli kodlama ayari     tam             tam
+#   HEVC, farkli VPS/SPS/PPS        2. YARI BOZUK   tam (hevc_mp4toannexb ile)
+#   farkli zaman tabani (mp4+mkv,   SURE BOZUK      tam
+#     25+30 fps mp4)                (6 sn -> 3 sn)
+#   once ses, sonra video akisi     2. YARI BOZUK   tam
+#   farkli kodek / ses kodegi       2. YARI BOZUK   -
+#   farkli cozunurluk / bit derinl. tek akista boyut degisir, oynatici bozar
+#
+# Bu yuzden uc karar var: ENGEL (yeniden kodlamadan olmaz), HAZIRLIK (dosyalar
+# once ayni duzende gecici MKV'lere KOPYALANIR) ve DOGRUDAN.
+BIRLESTIR_ENGEL, BIRLESTIR_HAZIRLIK, BIRLESTIR_DOGRUDAN = "engel", "hazirlik", "dogrudan"
+
+# Kod cozucu ayari (extradata) degisse de sorunsuz eklenenler: parametreler
+# akisin ICINDE de tasinir (HEVC'de hazirlik adimi iceri yazar). Digerlerinde
+# (MPEG-4/Xvid, Vorbis...) cozucu yalnizca ILK dosyanin ayarini gorur.
+BIRLESTIR_VIDEO_AYAR_SERBEST = frozenset({
+    "h264", "hevc", "av1", "vp9", "vp8", "mpeg2video", "mpeg1video"})
+BIRLESTIR_SES_AYAR_SERBEST = frozenset({
+    "aac", "mp3", "mp2", "ac3", "eac3", "opus", "flac", "dts", "truehd"})
+
+
+# OLCULDU: listedeki bir dosya acilamaz ya da okunurken bozulursa ffmpeg geri
+# kalani atip 0 ILE CIKIYOR; is "basarili" gorunuyordu. Tek belirti bu satirlar.
+BIRLESTIR_HATA_IZLERI = ("Impossible to open", "Error during demuxing")
+
+
+class BirlestirmeHatasi(Exception):
+    """Kullaniciya oldugu gibi gosterilecek birlestirme sorunu."""
+
+
+def dogal_sira(yol):
+    """'Bolum 2' < 'Bolum 10' siralamasi icin anahtar."""
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p)
+            for p in re.split(r"([0-9]+)", os.path.basename(yol).lower()) if p]
+
+
+def _extradata_bayt(akis):
+    """ffprobe -show_data dokumundeki extradata'yi bayt dizisine cevirir."""
+    baytlar = bytearray()
+    for satir in (akis.get("extradata") or "").splitlines():
+        # "00000010: fdf8 f800 ...  metin" - onaltilik sutun 40 karakter
+        if len(satir) > 10 and satir[8:10] == ": ":
+            baytlar += bytes.fromhex(satir[10:50].replace(" ", ""))
+    return bytes(baytlar)
+
+
+def hevc_parametreleri(ed):
+    """
+    hvcC'deki VPS/SPS/PPS birimleri. SEI atlanir: x265 butun ayar metnini
+    oraya yazar, CRF'i farkli iki dosya bosuna "uyumsuz" gorunurdu.
+    Cozulemezse extradata'nin kendisi doner.
+    """
+    if len(ed) < 23 or ed[0] != 1:
+        return ed
+    try:
+        birimler, i = [], 23
+        for _ in range(ed[22]):
+            tur, adet = ed[i] & 0x3F, int.from_bytes(ed[i + 1:i + 3], "big")
+            i += 3
+            for _ in range(adet):
+                boy = int.from_bytes(ed[i:i + 2], "big")
+                if i + 2 + boy > len(ed):
+                    return ed
+                if tur in (32, 33, 34):
+                    birimler.append((tur, ed[i + 2:i + 2 + boy]))
+                i += 2 + boy
+        return tuple(sorted(birimler))
+    except IndexError:
+        return ed
+
+
+def birlestirme_ozeti(bilgi):
+    """
+    ffprobe ciktisindan (-show_data -show_format -show_streams) birlestirme
+    karari icin gereken alanlar; video akisi yoksa None. SAF FONKSIYON.
+    """
+    video, sesler, duzen, altyazi = None, [], [], 0
+    for a in (bilgi or {}).get("streams", []):
+        tur = a.get("codec_type")
+        kapak = tur == "video" and (a.get("disposition") or {}).get("attached_pic")
+        duzen.append("kapak" if kapak else tur)
+        ed = _extradata_bayt(a)
+        if tur == "video" and not kapak and video is None:
+            donme = next((y["rotation"] for y in a.get("side_data_list") or []
+                          if "rotation" in y), 0)
+            sar = a.get("sample_aspect_ratio")
+            video = {
+                "kodek": a.get("codec_name"), "boyut": (a.get("width"), a.get("height")),
+                "piksel": a.get("pix_fmt"), "donme": int(donme) % 360,
+                "sar": sar if sar not in (None, "0:1", "N/A") else "1:1",
+                "transfer": a.get("color_transfer") or "",
+                "fps": a.get("avg_frame_rate") or "", "tb": a.get("time_base"),
+                "ayar": hevc_parametreleri(ed) if a.get("codec_name") == "hevc" else ed,
+            }
+        elif tur == "audio":
+            sesler.append({
+                "kodek": a.get("codec_name"), "hz": str(a.get("sample_rate")),
+                "kanal": a.get("channels"), "tb": a.get("time_base"), "ayar": ed,
+                "profil": a.get("profile") if a.get("codec_name") == "aac" else None,
+            })
+        elif tur == "subtitle":
+            altyazi += 1
+    if video is None:
+        return None
+    bicim = (bilgi.get("format") or {})
+    try:
+        sure = max(0.0, float(bicim.get("duration") or 0))
+    except ValueError:
+        sure = 0.0
+    return {"video": video, "sesler": sesler, "duzen": tuple(duzen),
+            "altyazi": altyazi, "sure": sure, "bicim": bicim.get("format_name") or ""}
+
+
+def birlestirme_karari(ozetler):
+    """
+    (karar, [(dosya_sirasi, neden)], [not]) dondurur. Her dosya ILK dosyayla
+    karsilastirilir. SAF FONKSIYON; olcumler icin bolum basindaki tabloya bakin.
+    """
+    engeller, hazirlik, notlar = [], [], []
+    okunamayan = [(i, "video akışı okunamadı") for i, o in enumerate(ozetler) if not o]
+    if okunamayan:
+        return BIRLESTIR_ENGEL, okunamayan, []
+
+    ilk = ozetler[0]
+    v0, s0 = ilk["video"], ilk["sesler"]
+    boyut = lambda b: f"{b[0]}x{b[1]}"
+    for i, o in enumerate(ozetler):
+        v, s = o["video"], o["sesler"]
+        fark = []
+        for alan, ad, yaz in (("kodek", "video kodeği", str), ("boyut", "çözünürlük", boyut),
+                              ("piksel", "piksel biçimi", str), ("sar", "piksel oranı", str),
+                              ("donme", "döndürme bilgisi", lambda x: f"{x}°")):
+            if v[alan] != v0[alan]:
+                fark.append(f"{ad} farklı ({yaz(v[alan])}, ilk dosyada {yaz(v0[alan])})")
+        if v["transfer"] and v0["transfer"] and v["transfer"] != v0["transfer"]:
+            fark.append(f"HDR/renk biçimi farklı ({v['transfer']}, ilk dosyada {v0['transfer']})")
+        if len(s) != len(s0):
+            fark.append(f"ses izi sayısı farklı ({len(s)}, ilk dosyada {len(s0)})")
+        else:
+            for a, b in zip(s, s0):
+                yaz = lambda x: (f"{x['kodek']} {x['profil'] or ''} {x['hz']} Hz "
+                                 f"{x['kanal']} kanal").replace("  ", " ")
+                if any(a[k] != b[k] for k in ("kodek", "hz", "kanal", "profil")):
+                    fark.append(f"ses biçimi farklı ({yaz(a)}, ilk dosyada {yaz(b)})")
+                elif a["ayar"] != b["ayar"] and a["kodek"] not in BIRLESTIR_SES_AYAR_SERBEST \
+                        and not (a["kodek"] or "").startswith("pcm_"):
+                    fark.append(f"{a['kodek']} kod çözücü ayarı farklı")
+        if (not fark and v["ayar"] != v0["ayar"]
+                and v["kodek"] not in BIRLESTIR_VIDEO_AYAR_SERBEST):
+            fark.append(f"{v['kodek']} kod çözücü ayarı farklı")
+        engeller.extend((i, f) for f in fark)
+
+        if (v["tb"] != v0["tb"] or [a["tb"] for a in s] != [a["tb"] for a in s0]):
+            hazirlik.append((i, "zaman tabanı farklı"))
+        elif o["duzen"] != ilk["duzen"] or "kapak" in o["duzen"]:
+            hazirlik.append((i, "akış düzeni farklı"))
+        elif v["kodek"] == "hevc" and v["ayar"] != v0["ayar"]:
+            hazirlik.append((i, "HEVC kodlama ayarı farklı"))
+        elif "avi" in o["bicim"]:
+            hazirlik.append((i, "AVI zaman damgası taşımıyor"))
+
+    if len({o["video"]["fps"] for o in ozetler}) > 1:
+        notlar.append("Kare hızları farklı: çıktı değişken kare hızlı olur, her "
+                      "bölüm kendi hızında oynar.")
+    if any(o["altyazi"] for o in ozetler):
+        notlar.append("Kaynaklardaki altyazı izleri birleştirilmez.")
+    if engeller:
+        return BIRLESTIR_ENGEL, engeller, notlar
+    if hazirlik:
+        return BIRLESTIR_HAZIRLIK, hazirlik, notlar
+    return BIRLESTIR_DOGRUDAN, [], notlar
+
+
+def birlestirme_listesi(yollar):
+    """concat demuxer'in okuyacagi dosya listesi. SAF FONKSIYON."""
+    satirlar = ["ffconcat version 1.0"]
+    for yol in yollar:
+        kacisli = os.path.abspath(yol).replace("\\", "/").replace("'", "'\\''")
+        satirlar.append(f"file '{kacisli}'")
+    return "\n".join(satirlar) + "\n"
+
+
+def build_join_prep_command(girdi, cikti, video_kodek):
+    """Bir dosyayi ortak duzende (video + sesler, 1/1000) gecici MKV'ye KOPYALAR."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+           "-fflags", "+genpts", "-i", girdi,
+           "-map", "0:V:0", "-map", "0:a?", "-map_metadata", "-1",
+           "-map_chapters", "-1", "-c", "copy"]
+    if video_kodek == "hevc":
+        # VPS/SPS/PPS her anahtar karenin onune yazilir; yoksa ikinci dosya ilk
+        # dosyanin parametreleriyle cozulmeye calisilir ve bozuk cikar.
+        cmd.extend(["-bsf:v", "hevc_mp4toannexb"])
+    return cmd + ["-y", cikti]
+
+
+def build_join_command(cfg, liste_dosyasi, video_kodek):
+    """Asil birlestirme komutu. SAF FONKSIYON."""
+    # "-xerror" EKLENMEZ: olculdu, MP4'lerin ek yerindeki zararsiz "Non-monotonic
+    # DTS" duzeltmesini de hata sayip saglam isi durduruyor. Acilamayan dosya
+    # ffmpeg'in ciktisindan yakalanir (bkz. BIRLESTIR_HATA_IZLERI).
+    cmd = ["ffmpeg", "-hide_banner", "-f", "concat", "-safe", "0",
+           "-i", liste_dosyasi, "-map", "0:V:0", "-map", "0:a?", "-c", "copy"]
+    if cfg["container"] == "mp4":
+        if video_kodek == "hevc":
+            cmd.extend(["-tag:v", "hvc1"])
+        cmd.extend(["-movflags", "+faststart"])
+    return cmd + ["-y", cfg["output_file"]]
+
+
 class ReadOnlyComboBox(ctk.CTkComboBox):
     """
     Salt-okunur acilan CTkComboBox.
@@ -2139,6 +2359,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         self.create_vp9_tab("VP9 (Google VOD)")
         self.create_cuda_tab("⚡ SAF CUDA")
         self.create_remux_tab("💬 SADECE ALTYAZI")
+        self.create_join_tab("🔗 Birleştir")
 
         # Acilis sekmesi BURADA SECILMEZ; donanim taramasindan SONRA secilir
         # (bkz. donanimi_uygula). Sebep olculdu: CTkTabview.set() 100 ms
@@ -2274,7 +2495,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         # Video alani TEK dosya tutar. Birden cok video birakildiginda eskiden
         # yalnizca ilki aliniyor, kalani sessizce kayboluyordu.
-        if sum(os.path.splitext(p)[1].lower() in VIDEO_EXTS for p in paths) > 1:
+        if (self._join_sekmesinde()
+                or sum(os.path.splitext(p)[1].lower() in VIDEO_EXTS for p in paths) > 1):
             return self._on_drop_kuyruk(event)
 
         video = next((p for p in paths if os.path.splitext(p)[1].lower() in VIDEO_EXTS), None)
@@ -2566,7 +2788,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return istenen
 
     def _tab_meta(self, is_pure_cuda, is_vp9, accent, supports_subs=True,
-                  is_remux=False, is_tamgpu=False):
+                  is_remux=False, is_tamgpu=False, is_join=False):
         """Sekme davranisini isim icinde metin aramak yerine veri olarak tasir."""
         return {
             "is_pure_cuda": is_pure_cuda,
@@ -2575,6 +2797,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             "supports_subs": supports_subs,
             # True ise kodlama YOK: video/ses kopyalanir, yalnizca altyazi eklenir.
             "is_remux": is_remux,
+            # True ise sekme TEK is uretir: listedeki videolar uc uca eklenir.
+            "is_join": is_join,
             # True ise kare AMF yuzeyinde kalir (kopyasiz hat, bkz.
             # create_tamgpu_tab). Cozucu artik burada belirlenir, sekme
             # icindeki bir listeyle degil.
@@ -3414,6 +3638,276 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         self._create_metadata_card(col_right, tab_vars)
 
+    # =======================================================
+    # BİRLEŞTİRME SEKMESİ (KODLAMA YOK)
+    # =======================================================
+    def create_join_tab(self, tab_name):
+        """Videolari yeniden kodlamadan uc uca ekleyen sekme."""
+        self.tabview.add(tab_name)
+        frame = self.tabview.tab(tab_name)
+        tab_vars = {"codec": "copy", "container": ctk.StringVar(value="mkv")}
+        tab_vars.update(self._tab_meta(is_pure_cuda=False, is_vp9=False,
+                                       accent=("#8e44ad", "#6c3483", "white"),
+                                       supports_subs=False, is_join=True))
+        self.tabs[tab_name] = tab_vars
+        self.join_files = []
+
+        kart = self.create_card(frame, "🔗 Birleştirilecek Videolar (sırayla)")
+        kart.pack(fill="x", padx=5, pady=(0, 10))
+        ctk.CTkLabel(
+            kart, text="Videolar yeniden kodlanmadan, listedeki sırayla uç uca eklenir; "
+                       "kalite aynen korunur.\nDosyaları pencereye sürükleyebilirsiniz.",
+            font=("Arial", 11), text_color="#AAAAAA", justify="left", anchor="w"
+        ).pack(anchor="w", padx=15, pady=(0, 8))
+
+        cerceve = ctk.CTkFrame(kart, fg_color="#1A1A1A", corner_radius=8)
+        cerceve.pack(fill="x", padx=15)
+        self.lst_join = tk.Listbox(
+            cerceve, height=8, selectmode="extended", exportselection=False,
+            font=("Consolas", 11), bg="#1A1A1A", fg="#DDDDDD", activestyle="none",
+            selectbackground="#8e44ad", selectforeground="white",
+            highlightthickness=0, borderwidth=0)
+        kaydirma = ctk.CTkScrollbar(cerceve, command=self.lst_join.yview)
+        self.lst_join.configure(yscrollcommand=kaydirma.set)
+        kaydirma.pack(side="right", fill="y", pady=4)
+        self.lst_join.pack(side="left", fill="both", expand=True, padx=8, pady=6)
+        self.lst_join.bind("<Delete>", lambda e: self.join_cikar())
+
+        dugmeler = ctk.CTkFrame(kart, fg_color="transparent")
+        dugmeler.pack(fill="x", padx=12, pady=8)
+        gri = {"fg_color": "#555555", "hover_color": "#444444"}
+        for metin, genislik, komut, renk in (
+                ("➕ Video Ekle", 120, self.join_sec, {}),
+                ("⬆️ Yukarı", 90, lambda: self.join_tasi(-1), gri),
+                ("⬇️ Aşağı", 90, lambda: self.join_tasi(1), gri),
+                ("🔤 Ada Göre Sırala", 140, self.join_sirala, gri),
+                ("➖ Çıkar", 80, self.join_cikar, gri),
+                ("🧹 Temizle", 90, self.join_temizle, gri)):
+            ctk.CTkButton(dugmeler, text=metin, width=genislik, command=komut,
+                          **renk).pack(side="left", padx=3)
+
+        self.lbl_join = ctk.CTkLabel(kart, text="", font=("Arial", 12),
+                                     justify="left", anchor="w", wraplength=640)
+        self.lbl_join.pack(fill="x", padx=15, pady=(0, 12))
+
+        kart_format = self.create_card(frame, "📦 Çıkış Konteyneri")
+        kart_format.pack(fill="x", padx=5, pady=(0, 10))
+        ReadOnlyComboBox(kart_format, variable=tab_vars["container"],
+                         values=["mkv", "mp4"]).pack(anchor="w", padx=15, pady=(0, 12))
+        self._join_goster()
+
+    def _join_sekmesinde(self):
+        return bool(self.tabs.get(self.tabview.get(), {}).get("is_join"))
+
+    def _birlestirme_ozeti(self, yol):
+        """Dosyanin birlestirme ozeti (onbellekli); okunamazsa None."""
+        try:
+            st = os.stat(yol)
+        except OSError:
+            return None
+        anahtar = (os.path.abspath(yol), st.st_size, st.st_mtime_ns)
+        if not hasattr(self, "_join_onbellek"):
+            self._join_onbellek = {}
+        if anahtar not in self._join_onbellek:
+            try:
+                sonuc = subprocess.run(
+                    [FFPROBE_BIN, "-v", "error", "-of", "json", "-show_data",
+                     "-show_format", "-show_streams", yol],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                    encoding="utf-8", errors="replace", timeout=60,
+                    creationflags=PENCERESIZ)
+                ozet = birlestirme_ozeti(json.loads(sonuc.stdout or "{}"))
+            except Exception:
+                return None         # gecici olabilir, onbellege YAZILMAZ
+            self._join_onbellek[anahtar] = ozet
+        return self._join_onbellek[anahtar]
+
+    def join_sec(self):
+        yollar = filedialog.askopenfilenames(
+            title="Birleştirilecek videoları seçin (Ctrl/Shift ile birden çok)",
+            initialdir=self.last_video_dir or None,
+            filetypes=[("Tüm Video Dosyaları", " ".join("*" + e for e in VIDEO_EXTS)), ("Tüm Dosyalar", "*.*")])
+        if yollar:
+            self.last_video_dir = os.path.dirname(yollar[0])
+            self.join_ekle(yollar)
+
+    def join_ekle(self, yollar):
+        # Explorer secimi rastgele sirada verebiliyor; her parti kendi icinde
+        # ada gore dizilir (Bolum 2 < Bolum 10), oncekilerin sirasi bozulmaz.
+        self.join_files.extend(sorted(map(os.path.normpath, yollar), key=dogal_sira))
+        self._join_goster()
+        self.lst_join.see("end")
+
+    def join_tasi(self, yon):
+        """Secili satirlari blok halinde bir yukari/asagi tasir."""
+        secili = list(self.lst_join.curselection())
+        if not secili or (secili[0] == 0 if yon < 0
+                          else secili[-1] == len(self.join_files) - 1):
+            return
+        for i in (secili if yon < 0 else reversed(secili)):
+            f = self.join_files
+            f[i], f[i + yon] = f[i + yon], f[i]
+        self._join_goster([i + yon for i in secili])
+
+    def join_sirala(self):
+        self.join_files.sort(key=dogal_sira)
+        self._join_goster()
+
+    def join_cikar(self):
+        for i in reversed(self.lst_join.curselection()):
+            del self.join_files[i]
+        self._join_goster()
+
+    def join_temizle(self):
+        self.join_files.clear()
+        self._join_goster()
+
+    def _join_goster(self, secili=()):
+        """Listeyi ve altindaki uygunluk yazisini tazeler."""
+        ozetler = [self._birlestirme_ozeti(y) for y in self.join_files]
+        self.lst_join.delete(0, "end")
+        for i, (yol, o) in enumerate(zip(self.join_files, ozetler), 1):
+            ayrinti = "okunamadı"
+            if o:
+                sn = int(o["sure"])
+                ses = o["sesler"][0]["kodek"] if o["sesler"] else "sessiz"
+                ayrinti = (f"{sn // 3600}:{sn % 3600 // 60:02d}:{sn % 60:02d}  "
+                           f"{o['video']['boyut'][0]}x{o['video']['boyut'][1]} "
+                           f"{o['video']['kodek']}/{ses}")
+            ad = os.path.basename(yol)
+            ad = ad if len(ad) <= 40 else ad[:39] + "…"
+            self.lst_join.insert("end", f"{i:2d}. {ad:<40}  {ayrinti}")
+        for i in secili:
+            self.lst_join.selection_set(i)
+        if secili:
+            self.lst_join.see(secili[0])
+
+        if len(ozetler) < 2:
+            self.lbl_join.configure(text="Birleştirmek için en az iki video ekleyin.",
+                                    text_color="#AAAAAA")
+            return
+        karar, nedenler, notlar = birlestirme_karari(ozetler)
+        toplam = int(sum(o["sure"] for o in ozetler if o))
+        if karar == BIRLESTIR_ENGEL:
+            metin, renk = ("❌ Yeniden kodlamadan birleştirilemez:\n"
+                           + self._join_nedenleri(self.join_files, nedenler)), "#FF6B6B"
+        else:
+            metin = (f"✅ Birleştirilebilir. Toplam süre {toplam // 3600}:"
+                     f"{toplam % 3600 // 60:02d}:{toplam % 60:02d}")
+            renk = "#00FF00"
+            if karar == BIRLESTIR_HAZIRLIK:
+                metin += ("\nDosyaların iç düzeni farklı; önce geçici kopyaları "
+                          "hazırlanacak (kodlama yok, geçici olarak ek disk alanı ister).")
+        if notlar:
+            metin += "\n" + "\n".join(f"ℹ️ {n}" for n in notlar)
+        self.lbl_join.configure(text=metin, text_color=renk)
+
+    @staticmethod
+    def _join_nedenleri(dosyalar, nedenler, sinir=5):
+        satirlar = [f"• {i + 1}. {os.path.basename(dosyalar[i])}: {n}"
+                    for i, n in nedenler[:sinir]]
+        if len(nedenler) > sinir:
+            satirlar.append(f"• … ve {len(nedenler) - sinir} fark daha")
+        return "\n".join(satirlar)
+
+    def _join_sorunu(self, cfg):
+        """Birlestirme isinin sorunu (baslik, metin); yoksa None."""
+        dosyalar = cfg["join_files"]
+        if len(dosyalar) < 2:
+            return ("Video Eksik", "Birleştirmek için listeye en az iki video ekleyin.")
+        for yol in dosyalar:
+            if not os.path.isfile(yol):
+                return ("Hata", f"Video dosyası bulunamadı:\n{yol}")
+        if cfg["output_dir"] and not os.path.isdir(cfg["output_dir"]):
+            return ("Hata", f"Çıkış klasörü bulunamadı:\n{cfg['output_dir']}")
+        ayni = lambda y: os.path.normcase(os.path.abspath(y))
+        if ayni(cfg["output_file"]) in map(ayni, dosyalar):
+            return ("Çıktı Kaynakla Aynı",
+                    "Çıktı dosyası listedeki bir videonun üzerine yazacak:\n"
+                    f"{os.path.basename(cfg['output_file'])}\n\n"
+                    "O videoyu listeden çıkarın ya da başka bir çıkış klasörü seçin.")
+        if (cfg.get("trim_start") or "").strip() or (cfg.get("trim_end") or "").strip():
+            return ("Kırpma Bu Modda Kullanılamaz",
+                    "Birleştirme kodlama yapmadığı için kırpma uygulanamaz.\n\n"
+                    "Kırpma alanlarını boşaltın.")
+        karar, nedenler, _ = birlestirme_karari([self._birlestirme_ozeti(y) for y in dosyalar])
+        if karar == BIRLESTIR_ENGEL:
+            if not all(map(self._birlestirme_ozeti, dosyalar)):
+                return ("Video Okunamadı", self._join_nedenleri(dosyalar, nedenler))
+            return ("Yeniden Kodlamadan Birleştirilemez",
+                    self._join_nedenleri(dosyalar, nedenler)
+                    + "\n\nBu dosyaları önce kodlama yapan bir sekmede aynı "
+                      "ayarlarla dönüştürün, sonra birleştirin.")
+        if cfg["container"] == "mp4" and not self.can_copy_audio(dosyalar[0], "mp4"):
+            return ("Ses MP4'e Kopyalanamıyor",
+                    "Bu videoların sesi MP4'e kopyalanamıyor. Konteyneri MKV seçin.")
+        gerekli = sum(map(os.path.getsize, dosyalar))
+        if karar == BIRLESTIR_HAZIRLIK:
+            gerekli *= 2
+        try:
+            bos = shutil.disk_usage(os.path.dirname(os.path.abspath(cfg["output_file"]))).free
+        except OSError:
+            return None
+        if bos < gerekli:
+            return ("Disk Alanı Yetersiz",
+                    f"Çıkış diskinde {gerekli / 1e9:.1f} GB boş alan gerekiyor, "
+                    f"{bos / 1e9:.1f} GB var.")
+        return None
+
+    def _birlestirmeyi_hazirla(self, cfg, gecici):
+        """
+        WORKER THREAD. Liste dosyasini (gerekirse gecici kopyalari) uretip asil
+        komutu dondurur: (cmd, notlar, beklenen_sure). Kullanici durdurduysa None.
+        """
+        dosyalar = cfg["join_files"]
+        # Kuyrukta beklerken dosyalar degismis olabilir; karar BURADA verilir.
+        for yol in dosyalar:
+            if not os.path.isfile(yol):
+                raise BirlestirmeHatasi(f"Video dosyası bulunamadı:\n{yol}")
+        ozetler = [self._birlestirme_ozeti(y) for y in dosyalar]
+        karar, nedenler, notlar = birlestirme_karari(ozetler)
+        if karar == BIRLESTIR_ENGEL:
+            raise BirlestirmeHatasi(self._join_nedenleri(dosyalar, nedenler))
+        kodek = ozetler[0]["video"]["kodek"]
+
+        girdiler = dosyalar
+        if karar == BIRLESTIR_HAZIRLIK:
+            girdiler = []
+            for i, yol in enumerate(dosyalar, 1):
+                if self.stop_requested:
+                    return None
+                self._thread_safe_log(f"📦 Hazırlık {i}/{len(dosyalar)}: {os.path.basename(yol)}")
+                ara = os.path.join(gecici, f"{i:04d}.mkv")
+                cmd = build_join_prep_command(yol, ara, kodek)
+                cmd[0] = FFMPEG_BIN
+                # stdin acik: iptal 'q' gonderir (bkz. _graceful_stop)
+                self.current_process = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                    errors="replace", creationflags=PENCERESIZ)
+                cikti = self.current_process.stdout.read()
+                kod = self.current_process.wait()
+                try:
+                    self.current_process.stdin.close()
+                except OSError:
+                    pass        # iptalde gonderilen 'q' bitmis surece yazilamaz
+                if self.stop_requested:
+                    return None
+                if kod != 0:
+                    raise BirlestirmeHatasi(f"{os.path.basename(yol)} hazırlanamadı:\n"
+                                            + cikti.strip()[-500:])
+                girdiler.append(ara)
+                self._thread_safe_progress(100.0 * i / len(dosyalar))
+            self._thread_safe_progress(0.0)
+
+        liste = os.path.join(gecici, "liste.txt")
+        with open(liste, "w", encoding="utf-8", newline="\n") as f:
+            f.write(birlestirme_listesi(girdiler))
+        notlar = [f"ℹ️ {n}" for n in notlar]
+        notlar.insert(0, f"🔗 {len(dosyalar)} video yeniden kodlanmadan birleştiriliyor.")
+        return (build_join_command(cfg, liste, kodek), notlar,
+                sum(o["sure"] for o in ozetler))
+
     def select_video(self):
         path = filedialog.askopenfilename(
             title="Dönüştürülecek Videoyu Seçin",
@@ -3442,6 +3936,11 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         self.txt_queue.configure(state="normal")
         self.txt_queue.delete("1.0", tk.END)
         for i, job in enumerate(self.job_queue, 1):
+            if job.get("is_join"):
+                self.txt_queue.insert(tk.END, "%2d. %-38s  BİRLEŞTİR %d video -> %s\n" % (
+                    i, os.path.basename(job["input_file"])[:38],
+                    len(job["join_files"]), job["container"]))
+                continue
             if job.get("is_remux"):
                 self.txt_queue.insert(tk.END, "%2d. %-38s  ALTYAZI %s -> %s\n" % (
                     i, os.path.basename(job["input_file"])[:38],
@@ -3463,6 +3962,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
     def add_to_queue(self):
         """Bir ya da BIRDEN COK video sectirip hepsini kuyruga ekler."""
+        if self._join_sekmesinde():
+            # Bu sekmede is, listenin TAMAMIDIR; dosyalar tek tek is olmaz.
+            return self.add_selected_to_queue()
         yollar = filedialog.askopenfilenames(
             title="Kuyruğa eklenecek videoları seçin (Ctrl/Shift ile birden çok)",
             initialdir=self.last_video_dir or None,
@@ -3637,6 +4139,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         destekleyen sekmelerde) o videoyla eslesen altyazidir. elle_altyazi:
         {video: altyazi}, ada gore eslestirmenin yerine gecer.
         """
+        if self._join_sekmesinde():
+            self.join_ekle(videolar)
+            return 0
         elle_altyazi = elle_altyazi or {}
         tab_vars = self.tabs.get(self.tabview.get(), {})
         altyazi_destegi = tab_vars.get("supports_subs", True)
@@ -3798,6 +4303,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return
         if not os.path.isfile(self.video_path.get()):
             messagebox.showerror("Hata", "Seçilen video dosyası bulunamadı.")
+            return
+
+        if self._join_sekmesinde():
+            messagebox.showinfo("Önizleme Yok", "Birleştirme görüntüye dokunmaz; önizlenecek bir değişiklik yok.")
             return
 
         cfg = self.collect_config()
@@ -4314,6 +4823,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # tasimaz (hicbiri degismiyor); ad yalnizca ne yapildigini soyler.
         if cfg.get("is_remux"):
             return os.path.join(klasor, f"{isim}_Altyazili.{cfg['container']}")
+        if cfg.get("is_join"):
+            return os.path.join(klasor, f"{isim}_Birlesik.{cfg['container']}")
 
         etiket_codec = "VP9" if cfg["is_vp9"] else cfg["codec_v"].split('_')[0].upper()
         etiket_scale = cfg["scale"] if cfg["scale"] != "Orijinal" else "Orijinal"
@@ -4496,6 +5007,20 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         """
         tab_name = self.tabview.get()
         tab_vars = self.tabs[tab_name]
+        if tab_vars.get("is_join"):
+            # Kodlayici ayarlarinin hicbiri bu sekmede yok; is kendi alanlarini tasir.
+            cfg = {
+                "tab_name": tab_name, "is_join": True, "is_remux": False,
+                "is_vp9": False, "is_pure_cuda": False, "codec_v": "copy",
+                "copy_audio": True, "sub_file": "", "scale": "Orijinal", "cq_val": "-",
+                "join_files": list(self.join_files),
+                "input_file": self.join_files[0] if self.join_files else "",
+                "container": tab_vars["container"].get(),
+                "output_dir": self.output_dir.get().strip(),
+                "trim_start": self.trim_start.get(), "trim_end": self.trim_end.get(),
+            }
+            cfg["output_file"] = self._build_output_path(cfg)
+            return cfg
         is_pure_cuda = tab_vars["is_pure_cuda"]
         is_vp9 = tab_vars["is_vp9"]
         is_remux = tab_vars.get("is_remux", False)
@@ -4742,6 +5267,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return ("FFmpeg Yok",
                     "FFmpeg bulunamadı. Önce '⚙️ FFmpeg Yolu' düğmesiyle "
                     "ffmpeg.exe ve ffprobe.exe'nin bulunduğu klasörü gösterin.")
+        if cfg.get("is_join"):
+            return self._join_sorunu(cfg)
         if not os.path.isfile(cfg["input_file"]):
             return ("Hata", f"Video dosyası bulunamadı:\n{cfg['input_file']}")
         if cfg["output_dir"] and not os.path.isdir(cfg["output_dir"]):
@@ -4845,7 +5372,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         Mevcut arayuz durumundan bir is tanimi uretir; dogrulama ve kullanici
         onaylari ANA THREAD'de burada alinir. Uygun degilse None doner.
         """
-        if not self.video_path.get():
+        if not self.video_path.get() and not self._join_sekmesinde():
             messagebox.showerror("Hata", "Önce dönüştürülecek videoyu seçin!")
             return None
 
@@ -5042,76 +5569,95 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             self._thread_safe_log(f"⚠️ Bozuk çıktı işaretlenemedi: {e}")
         return None
 
+    def _kodlama_komutu(self, cfg):
+        """WORKER THREAD. Kaynagi olcup kodlama komutunu kurar: (cmd, notlar, sure)."""
+        input_file = cfg["input_file"]
+        container = cfg["container"]
+
+        total_duration = self.get_video_duration(input_file)
+        if total_duration > 0:
+            self._thread_safe_log(f"⏱️ Video Toplam Süresi: {total_duration:.2f} saniye")
+        else:
+            self._thread_safe_log("⚠️ Video süresi okunamadı: ilerleme çubuğu ve ETA çalışmayacak. (Dönüştürme normal şekilde devam eder.)")
+        # Kirpma varsa yuzde CIKTININ suresine gore hesaplanir.
+        total_duration = islenecek_sure(total_duration, cfg)
+
+        # --- OLCUMLER ---
+        # Komut kurmak icin gereken, ancak ancak GERCEKTEN denenerek
+        # ogrenilebilecek her sey burada toplanir; build_command bunlari
+        # veri olarak alir ve kendisi hicbir olcum yapmaz (saf fonksiyon).
+        is_remux = cfg.get("is_remux", False)
+        kaynak_pix = "" if is_remux else self.get_video_pix_fmt(input_file)
+        cuda_frames = self.can_use_cuda_frames(input_file) if cfg["is_pure_cuda"] else False
+
+        # 12-bit + renk filtresi: NVDEC kareyi cozebiliyor ama RAM'e
+        # indirilemiyor. Isi patlatmak yerine filtreleri CPU'ya aliyoruz.
+        # Kare GPU'da nv12'ye dusuruluyorsa (8-bit cikti) indirme MUMKUN;
+        # yalnizca kare gercekten 12-bit kaliyorsa CPU'ya alinir.
+        if (cuda_frames and color_filter_of(cfg)
+                and cuda_kare_formati(cfg, kaynak_pix) == "p016le"):
+            cuda_frames = False
+            self._thread_safe_log(
+                f"⚠️ {kaynak_pix} kaynakta renk filtresi GPU belleğine indirilemiyor; "
+                "filtreler CPU'da çalışacak (kodlama yine NVENC)."
+            )
+
+        # Sadece-altyazi modunda gomulu izler HER konteynerde onemli: harici
+        # altyazinin cikti indeksi ve "-c:s:N" eslemesi onlarin sayisina bagli.
+        if is_remux:
+            gomulu_subs = (self.get_subtitle_codecs(input_file)
+                           if cfg.get("keep_embedded_subs", True) else [])
+            sub_charenc, sub_cevrim = detect_sub_charenc(
+                cfg["sub_file"], cfg.get("sub_charenc_zorla", ""))
+        else:
+            gomulu_subs = (self.get_subtitle_codecs(input_file)
+                           if container == "mkv" and not cfg["sub_file"] else [])
+            sub_charenc, sub_cevrim = "", False
+
+        probes = {
+            "cuda_frames": cuda_frames,
+            "pix_fmt": kaynak_pix,
+            # Remux'ta kare hic dokunulmadigi icin etiket de aynen kalir.
+            "renk_etiketsiz": (False if is_remux
+                               else not self.renk_etiketi_var_mi(input_file)),
+            "sub_codecs": gomulu_subs,
+            "sub_charenc": sub_charenc,
+            "sub_needs_transcode": sub_cevrim,
+            "audio_copy_ok": (self.can_copy_audio(input_file, container)
+                              if cfg["copy_audio"] and not is_remux else False),
+            # "Kopyala" secili olsa da olculur: kopyalama basarisiz olursa
+            # devreye giren yedek bitrate de kaynagi asmamali.
+            "audio_bitrate": (None if is_remux
+                              else self.get_audio_bitrate(input_file)),
+        }
+
+        cmd, notes = build_command(cfg, probes)
+        return cmd, notes, total_duration
+
     def run_ffmpeg(self, cfg, son_is=True):
         """
         Worker thread. DIKKAT: Bu metot hicbir Tk degiskenine/widget'ina DOKUNMAZ.
         Butun ayarlar ve kullanici onaylari ana thread'de alinip cfg ile gelir;
         UI'a geri bildirim yalnizca _thread_safe_* yardimcilari uzerinden yapilir.
         """
+        join_gecici, join_hatasi = None, ""
         try:
             active_tab_name = cfg["tab_name"]
-            input_file = cfg["input_file"]
-            container = cfg["container"]
             output_file = cfg["output_file"]
 
-            total_duration = self.get_video_duration(input_file)
-            if total_duration > 0:
-                self._thread_safe_log(f"⏱️ Video Toplam Süresi: {total_duration:.2f} saniye")
+            if cfg.get("is_join"):
+                # Cikti klasorunde: gecici kopyalar buyuk olabilir ve bos alan
+                # denetimi o disk icin yapildi. finally'de silinir.
+                join_gecici = tempfile.mkdtemp(
+                    prefix="vidforge_gecici_", dir=os.path.dirname(os.path.abspath(output_file)))
+                hazir = self._birlestirmeyi_hazirla(cfg, join_gecici)
+                if hazir is None or self.stop_requested:
+                    self._thread_safe_log("⚠️ İŞLEM KULLANICI TARAFINDAN İPTAL EDİLDİ.")
+                    self._thread_safe_progress(0.0)
+                    return
+                cmd, notes, total_duration = hazir
             else:
-                self._thread_safe_log("⚠️ Video süresi okunamadı: ilerleme çubuğu ve ETA çalışmayacak. (Dönüştürme normal şekilde devam eder.)")
-            # Kirpma varsa yuzde CIKTININ suresine gore hesaplanir.
-            total_duration = islenecek_sure(total_duration, cfg)
-
-            # --- OLCUMLER ---
-            # Komut kurmak icin gereken, ancak ancak GERCEKTEN denenerek
-            # ogrenilebilecek her sey burada toplanir; build_command bunlari
-            # veri olarak alir ve kendisi hicbir olcum yapmaz (saf fonksiyon).
-            is_remux = cfg.get("is_remux", False)
-            kaynak_pix = "" if is_remux else self.get_video_pix_fmt(input_file)
-            cuda_frames = self.can_use_cuda_frames(input_file) if cfg["is_pure_cuda"] else False
-
-            # 12-bit + renk filtresi: NVDEC kareyi cozebiliyor ama RAM'e
-            # indirilemiyor. Isi patlatmak yerine filtreleri CPU'ya aliyoruz.
-            # Kare GPU'da nv12'ye dusuruluyorsa (8-bit cikti) indirme MUMKUN;
-            # yalnizca kare gercekten 12-bit kaliyorsa CPU'ya alinir.
-            if (cuda_frames and color_filter_of(cfg)
-                    and cuda_kare_formati(cfg, kaynak_pix) == "p016le"):
-                cuda_frames = False
-                self._thread_safe_log(
-                    f"⚠️ {kaynak_pix} kaynakta renk filtresi GPU belleğine indirilemiyor; "
-                    "filtreler CPU'da çalışacak (kodlama yine NVENC)."
-                )
-
-            # Sadece-altyazi modunda gomulu izler HER konteynerde onemli: harici
-            # altyazinin cikti indeksi ve "-c:s:N" eslemesi onlarin sayisina bagli.
-            if is_remux:
-                gomulu_subs = (self.get_subtitle_codecs(input_file)
-                               if cfg.get("keep_embedded_subs", True) else [])
-                sub_charenc, sub_cevrim = detect_sub_charenc(
-                    cfg["sub_file"], cfg.get("sub_charenc_zorla", ""))
-            else:
-                gomulu_subs = (self.get_subtitle_codecs(input_file)
-                               if container == "mkv" and not cfg["sub_file"] else [])
-                sub_charenc, sub_cevrim = "", False
-
-            probes = {
-                "cuda_frames": cuda_frames,
-                "pix_fmt": kaynak_pix,
-                # Remux'ta kare hic dokunulmadigi icin etiket de aynen kalir.
-                "renk_etiketsiz": (False if is_remux
-                                   else not self.renk_etiketi_var_mi(input_file)),
-                "sub_codecs": gomulu_subs,
-                "sub_charenc": sub_charenc,
-                "sub_needs_transcode": sub_cevrim,
-                "audio_copy_ok": (self.can_copy_audio(input_file, container)
-                                  if cfg["copy_audio"] and not is_remux else False),
-                # "Kopyala" secili olsa da olculur: kopyalama basarisiz olursa
-                # devreye giren yedek bitrate de kaynagi asmamali.
-                "audio_bitrate": (None if is_remux
-                                  else self.get_audio_bitrate(input_file)),
-            }
-
-            cmd, notes = build_command(cfg, probes)
+                cmd, notes, total_duration = self._kodlama_komutu(cfg)
             for note in notes:
                 self._thread_safe_log(note)
 
@@ -5147,6 +5693,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
                 if line:
                     self._ffmpeg_tail.append(line)
+                    if cfg.get("is_join") and any(iz in line for iz in BIRLESTIR_HATA_IZLERI):
+                        join_hatasi = join_hatasi or line
 
                 if "time=" in line and total_duration > 0:
                     try:
@@ -5196,6 +5744,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                         self._thread_safe_log(f"⚠️ Dosya silinemedi: İzin reddedildi veya dosya kullanımda. Hata: {e}")
                 return
 
+            if join_hatasi and self.current_process.returncode == 0:
+                self._mark_broken_output(output_file)
+                raise BirlestirmeHatasi(
+                    "Dosyalardan biri okunamadığı için çıktı eksik kaldı; "
+                    f"'.bozuk' ekiyle işaretlendi.\n\n{join_hatasi}")
+
             # --- BAŞARILI BİTİŞ ---
             if self.current_process.returncode == 0:
                 self.after(0, self.progress_bar.set, 1.0)
@@ -5203,6 +5757,16 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 self.after(0, lambda: self.lbl_eta.configure(text="Tamamlandı!"))
                 self._thread_safe_log("=" * 60)
                 self._thread_safe_log(f"🎉 İŞLEM KUSURSUZ TAMAMLANDI!")
+                if cfg.get("is_join"):
+                    # Son guvence: eksik bolum sessizce "basarili" gorunmesin.
+                    gercek = self.get_video_duration(output_file)
+                    pay = 1 + 0.5 * len(cfg["join_files"])
+                    if gercek < total_duration - pay:
+                        uyari = (f"Birleşik video beklenenden kısa: {gercek:.0f} sn, "
+                                 f"kaynakların toplamı {total_duration:.0f} sn.\n\n"
+                                 "Kaynakları silmeden önce çıktıyı kontrol edin.")
+                        self._thread_safe_log("⚠️ " + uyari.replace("\n\n", " "))
+                        self.after(0, messagebox.showwarning, "Süre Uyuşmuyor", uyari)
 
                 # Klasor/ses/dialog yalnizca kuyrugun SON isinde: 10 islik bir
                 # kuyrukta 10 kez explorer acmak kimsenin istedigi sey degil.
@@ -5241,9 +5805,14 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 self.after(0, messagebox.showerror, "Hata",
                            "FFmpeg bir hata döndürdü. Detaylar için siyah log ekranına bakın." + ek_mesaj)
 
+        except BirlestirmeHatasi as e:
+            self._thread_safe_log(f"❌ Birleştirilemedi: {e}")
+            self.after(0, messagebox.showerror, "Birleştirilemedi", str(e))
         except Exception as e:
             self._thread_safe_log(f"❌ BEKLENMEYEN HATA: {str(e)}")
         finally:
+            if join_gecici:
+                shutil.rmtree(join_gecici, ignore_errors=True)
             # Butonlari run_queue sifirlar: kuyrugun ortasinda "Baslat"in tekrar
             # aktiflesmesi ikinci bir kuyrugun paralel baslamasina yol acardi.
             self.current_process = None
