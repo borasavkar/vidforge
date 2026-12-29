@@ -31,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.7.0"
+SURUM = "2.8.0"
 
 
 def surum_metni():
@@ -2033,7 +2033,7 @@ def ornek_puanlari(kare_puanlari, kare_sayilari):
 
 
 # =======================================================
-# VIDEO BIRLESTIRME (YENIDEN KODLAMA YOK)
+# VIDEO BIRLESTIRME
 # =======================================================
 # ffmpeg'in concat demuxer'i dosyalari uc uca ekler, paketler kopyalanir. Akis
 # ozellikleri tutmazsa ffmpeg cogu zaman HATA VERMEZ, bozuk dosya uretip 0 ile
@@ -2113,6 +2113,18 @@ def hevc_parametreleri(ed):
         return ed
 
 
+def _sar_sadelestir(sar):
+    """
+    1'e %1'den yakin piksel orani "1:1" sayilir: 1080p'den 854x480'e inen her
+    dosya 1280:1281 tasir; goze gorunmeyen bu fark bosuna kodlama yaptirirdi.
+    """
+    try:
+        pay, payda = map(int, sar.split(":"))
+        return "1:1" if not pay or not payda or abs(pay / payda - 1) < 0.01 else sar
+    except (AttributeError, ValueError):
+        return "1:1"
+
+
 def birlestirme_ozeti(bilgi):
     """
     ffprobe ciktisindan (-show_data -show_format -show_streams) birlestirme
@@ -2127,12 +2139,12 @@ def birlestirme_ozeti(bilgi):
         if tur == "video" and not kapak and video is None:
             donme = next((y["rotation"] for y in a.get("side_data_list") or []
                           if "rotation" in y), 0)
-            sar = a.get("sample_aspect_ratio")
             video = {
                 "kodek": a.get("codec_name"), "boyut": (a.get("width"), a.get("height")),
                 "piksel": a.get("pix_fmt"), "donme": int(donme) % 360,
-                "sar": sar if sar not in (None, "0:1", "N/A") else "1:1",
-                "transfer": a.get("color_transfer") or "",
+                "sar": _sar_sadelestir(a.get("sample_aspect_ratio")),
+                "transfer": a.get("color_transfer") or "", "matris": a.get("color_space"),
+                "primer": a.get("color_primaries"), "aralik": a.get("color_range"),
                 "fps": a.get("avg_frame_rate") or "", "tb": a.get("time_base"),
                 "ayar": hevc_parametreleri(ed) if a.get("codec_name") == "hevc" else ed,
             }
@@ -2213,6 +2225,228 @@ def birlestirme_karari(ozetler):
     if hazirlik:
         return BIRLESTIR_HAZIRLIK, hazirlik, notlar
     return BIRLESTIR_DOGRUDAN, [], notlar
+
+
+# ---- FARKLI VIDEOLARI ESITLEME ----
+# Bicimi tutmayan videolar ORNEK videonun bicimine kodlanir, tutanlara hic
+# dokunulmaz; sonra her sey yukaridaki kopyalama yolundan birlesir.
+ESITLE_BUYUK, ESITLE_ILK, ESITLE_KUCUK = "En büyük video", "İlk video", "En küçük video"
+ESITLE_ORNEKLER = [ESITLE_BUYUK, ESITLE_ILK, ESITLE_KUCUK]
+# Ayni bicimi uretebilecek kodlayicilar, deneme sirasiyla (donanim once).
+ESITLE_KODLAYICILAR = {
+    "h264": ("h264_amf", "h264_nvenc", "libx264"),
+    "hevc": ("hevc_amf", "hevc_nvenc", "libx265"),
+    "av1": ("av1_amf", "av1_nvenc", "libsvtav1"),
+}
+ESITLE_SES_KODEKLERI = {"aac": "aac", "ac3": "ac3", "eac3": "eac3", "mp3": "libmp3lame"}
+HDR_TRANSFERLER = frozenset({"smpte2084", "arib-std-b67"})
+# matris -> (renk uzayi, transfer): kaynakta etiket yoksa kullanilir.
+ESITLE_RENK = {"bt709": ("bt709", "bt709"), "smpte170m": ("smpte170m", "smpte170m"),
+               "bt470bg": ("bt470bg", "bt470bg"), "bt2020nc": ("bt2020", "bt2020-10")}
+
+
+def _gorunen_boyut(v):
+    """Dondurme ve piksel orani uygulanmis (ekranda gorunen) boyut."""
+    w, h = v["boyut"]
+    pay, _, payda = v["sar"].partition(":")
+    w = w * int(pay) / (int(payda or 1) or 1)
+    return (h, w) if v["donme"] in (90, 270) else (w, h)
+
+
+def _renk_matrisi(v):
+    if v.get("matris") in ESITLE_RENK:
+        return v["matris"]
+    w, h = _gorunen_boyut(v)
+    return "bt709" if max(w, h) >= 1280 or min(w, h) > 576 else "smpte170m"
+
+
+def esitleme_video_hedefi(v):
+    """
+    Ornek videonun bicimi. Kodlayicilarin birebir uretemeyecegi bicimlerde
+    (VP9, dondurulmus telefon videosu, 4:2:2...) yakin ve standart bir hedef
+    secilir; o zaman ornek de dahil hepsi kodlanir.
+    """
+    on_bit = bool(re.search(r"(1[0246](le|be)|p01\d)", v["piksel"] or ""))
+    piksel = "yuv420p10le" if on_bit else "yuv420p"
+    hedef = {"kodek": v["kodek"], "boyut": tuple(v["boyut"]), "piksel": piksel,
+             "sar": "1:1", "donme": 0, "transfer": v["transfer"],
+             "matris": _renk_matrisi(v), "primer": v.get("primer") or ""}
+    if not (v["kodek"] in ESITLE_KODLAYICILAR and v["piksel"] == piksel
+            and not (on_bit and v["kodek"] == "h264") and v["donme"] == 0
+            and v["sar"] == "1:1" and v.get("aralik") != "pc"
+            and not any(x % 2 for x in v["boyut"])):
+        hedef["kodek"] = "hevc" if on_bit else "h264"
+        hedef["boyut"] = tuple(max(2, round(x / 2) * 2) for x in _gorunen_boyut(v))
+    return hedef
+
+
+def _video_uyuyor(v, hedef):
+    return (all(v[k] == hedef[k] for k in ("kodek", "piksel", "sar", "donme"))
+            and tuple(v["boyut"]) == tuple(hedef["boyut"]) and v.get("aralik") != "pc"
+            and not (v["transfer"] and hedef["transfer"]
+                     and v["transfer"] != hedef["transfer"]))
+
+
+def _ses_uyuyor(a, b):
+    return all(a[k] == b[k] for k in ("kodek", "hz", "kanal", "profil"))
+
+
+def esitleme_plani(ozetler, ornek=ESITLE_BUYUK):
+    """
+    Birlestirilemeyen videolari ortak bicime getirme plani. SAF FONKSIYON.
+    (hedef, adimlar, engel) dondurur. adimlar[i]: None = dosyaya dokunulmaz,
+    yoksa {"video": kodlansin mi, "sesler": None (hepsi kopya) ya da
+    [(kaynak izi / None = sessizlik, kodlansin mi)]}.
+    """
+    videolar = [o["video"] for o in ozetler]
+    if len({v["transfer"] if v["transfer"] in HDR_TRANSFERLER else "" for v in videolar}) > 1:
+        return None, [], "HDR ile SDR (ya da farklı HDR türleri) bir arada eşitlenemez."
+
+    alanlar = lambda v: (v["kodek"], tuple(v["boyut"]), v["piksel"], v["sar"], v["donme"])
+    ayni_video = (len(set(map(alanlar, videolar))) == 1
+                  and len({v["transfer"] for v in videolar} - {""}) <= 1
+                  and (videolar[0]["kodek"] in BIRLESTIR_VIDEO_AYAR_SERBEST
+                       or len({v["ayar"] for v in videolar}) == 1))
+    alan = [_gorunen_boyut(v)[0] * _gorunen_boyut(v)[1] for v in videolar]
+    if ornek == ESITLE_ILK:
+        adaylar = [0]
+    else:
+        sinir = (min if ornek == ESITLE_KUCUK else max)(alan)
+        adaylar = [i for i, a in enumerate(alan) if a == sinir]
+    # Ayni boyuttakiler arasinda en az kodlama gerektiren ornek alinir.
+    kodlanacak = lambda i: sum(
+        o["sure"] for o in ozetler
+        if not _video_uyuyor(o["video"], esitleme_video_hedefi(videolar[i])))
+    ref = min(adaylar, key=kodlanacak)
+    hedef = {"ornek": ref, "video": None if ayni_video else esitleme_video_hedefi(videolar[ref])}
+
+    ses_listeleri = [o["sesler"] for o in ozetler]
+    adet = max(map(len, ses_listeleri))
+    ayni_ses = all(len(s) == adet and all(
+        _ses_uyuyor(a, b) and (a["ayar"] == b["ayar"]
+                               or a["kodek"] in BIRLESTIR_SES_AYAR_SERBEST
+                               or (a["kodek"] or "").startswith("pcm_"))
+        for a, b in zip(s, ses_listeleri[0])) for s in ses_listeleri)
+    hedef["sesler"] = []
+    if not ayni_ses:
+        # Sesin ornegi goruntununkinden AYRI secilir: once kanal sayisi (stereo,
+        # mono ornege uydurulup kaybolmasin), esitlikte en az kodlama.
+        ornek_ses = max((s for s in ses_listeleri if s), key=lambda s: (
+            s[0]["kanal"] or 0,
+            sum(o["sure"] for o in ozetler if o["sesler"] and _ses_uyuyor(o["sesler"][0], s[0]))))
+        for t in range(adet):
+            a = ornek_ses[t] if t < len(ornek_ses) else ornek_ses[0]
+            tutulur = (a["kodek"] in ESITLE_SES_KODEKLERI and (a["kanal"] or 9) <= 6
+                       and a["profil"] in (None, "LC"))
+            hedef["sesler"].append({
+                "kodek": a["kodek"] if tutulur else "aac",
+                "profil": a["profil"] if tutulur else "LC",
+                "hz": a["hz"] if tutulur or a["hz"] in ("44100", "48000") else "48000",
+                "kanal": a["kanal"] if tutulur else min(a["kanal"] or 2, 6)})
+
+    adimlar = []
+    for o in ozetler:
+        video = not ayni_video and not _video_uyuyor(o["video"], hedef["video"])
+        s, sesler = o["sesler"], None
+        if not ayni_ses:
+            sesler = []
+            for t, h in enumerate(hedef["sesler"]):
+                # Eksik ize ilk izin kopyasi konur: ikinci izi secen izleyici o
+                # bolumde sessizlikle karsilasmasin.
+                k = t if t < len(s) else (0 if s else None)
+                sesler.append((k, k is None or not _ses_uyuyor(s[k], h)))
+            if [(t, False) for t in range(len(s))] == sesler:
+                sesler = None
+        adimlar.append({"video": video, "sesler": sesler} if video or sesler else None)
+    return hedef, adimlar, ""
+
+
+def esitleme_metni(ozet, hedef, adim):
+    """Bir dosyaya ne yapilacaginin kisa anlatimi."""
+    yaz = []
+    if adim["video"]:
+        b, h = ozet["video"]["boyut"], hedef["video"]["boyut"]
+        yaz.append(f"görüntü {b[0]}x{b[1]} {ozet['video']['kodek']} → "
+                   f"{h[0]}x{h[1]} {hedef['video']['kodek']}")
+    if adim["sesler"]:
+        yaz.append("sessiz ses izi eklenir" if not ozet["sesler"] else "ses eşitlenir")
+    return ", ".join(yaz)
+
+
+def esitleme_filtresi(v, hedef):
+    """Goruntuyu en-boy oranini bozmadan (gerekirse siyah kenarla) hedefe sigdirir."""
+    w, h = _gorunen_boyut(v)
+    W, H = hedef["boyut"]
+    k = min(W / w, H / h)
+    # %1'in altindaki fark yuvarlamadir (854x480 = 16:9); kenarlik konmaz.
+    nw, nh = (T if abs(T - x * k) <= T * 0.01 else max(2, int(x * k / 2) * 2)
+              for x, T in ((w, W), (h, H)))
+    matris = hedef["matris"]
+    primer, transfer = ESITLE_RENK[matris]
+    vf = [f"scale={nw}:{nh}:flags=lanczos:in_color_matrix={_renk_matrisi(v)}"
+          f":out_color_matrix={matris}:out_range=tv"]
+    if (nw, nh) != (W, H):
+        vf.append(f"pad={W}:{H}:{(W - nw) // 4 * 2}:{(H - nh) // 4 * 2}")
+    vf.append("setsar=1")
+    vf.append(f"setparams=range=tv:colorspace={matris}"
+              f":color_primaries={hedef['primer'] or primer}"
+              f":color_trc={hedef['transfer'] or transfer}")
+    return ",".join(vf)
+
+
+def esitleme_kodlayici_ayari(kod, hedef):
+    """Arsiv kalitesinde (CQ bandinin alt ucu, VMAF ~96) kodlayici ayarlari."""
+    on_bit = hedef["piksel"] == "yuv420p10le"
+    if kod.startswith("lib"):
+        ayar = {"libx264": ["-preset", "medium", "-crf", "18"],
+                "libx265": ["-preset", "medium", "-crf", "20", "-x265-params", "log-level=error"],
+                "libsvtav1": ["-preset", "7", "-crf", "24"]}[kod]
+        return ["-c:v", kod, *ayar, "-pix_fmt", hedef["piksel"]]
+    cq = str(get_cq_range(kod, "Orijinal", hedef["boyut"])[0])
+    if kod.endswith("_amf"):
+        ayar = ["-rc", "cqp", "-qp_i", cq, "-qp_p", cq, "-quality", "quality"]
+        if kod in AMF_QP_B_KODEKLERI:
+            ayar += ["-qp_b", cq, "-bf", AMF_B_KARE if kod == "h264_amf" else AMF_B_KARE_KAPALI]
+        return ["-c:v", kod, *ayar, "-pix_fmt", "p010le" if on_bit else "nv12"]
+    ayar = ["-preset:v", "p5", "-rc:v", "vbr", "-cq:v", cq, "-b:v", "0", "-spatial-aq", "1"]
+    if kod == "hevc_nvenc":
+        ayar += ["-profile:v", "main10" if on_bit else "main", "-level:v", HEVC_LEVEL]
+    elif kod == "h264_nvenc":
+        ayar += ["-level:v", H264_LEVEL]
+    return ["-c:v", kod, *ayar, "-pix_fmt", "p010le" if on_bit else "yuv420p"]
+
+
+def build_match_command(girdi, cikti, ozet, hedef, adim, kodlayici):
+    """Bir dosyayi hedef bicime getirir; uyan akislar kopyalanir. SAF FONKSIYON."""
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
+           "-progress", "pipe:1", "-fflags", "+genpts", "-i", girdi]
+    sesler = adim["sesler"]
+    if sesler and any(k is None for k, _ in sesler):
+        cmd += ["-f", "lavfi", "-t", f"{ozet['sure']:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+    cmd += ["-map", "0:V:0"]
+    if sesler:
+        for k, _ in sesler:
+            cmd += ["-map", "1:a:0" if k is None else f"0:a:{k}"]
+    else:
+        cmd += ["-map", "0:a?"]
+    cmd += ["-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy"]
+    if adim["video"]:
+        cmd += ["-vf", esitleme_filtresi(ozet["video"], hedef["video"]),
+                *esitleme_kodlayici_ayari(kodlayici, hedef["video"])]
+    for t, (_, kodla) in enumerate(sesler or ()):
+        if kodla:
+            h = hedef["sesler"][t]
+            cmd += [f"-c:a:{t}", ESITLE_SES_KODEKLERI[h["kodek"]], f"-ar:a:{t}", h["hz"],
+                    f"-ac:a:{t}", str(h["kanal"]), f"-b:a:{t}", f"{96 * h['kanal']}k"]
+    return cmd + ["-y", cikti]
+
+
+def build_match_test_command(hedef, kodlayici, cikti):
+    """Kodlayici hedef kareyi birebir uretebiliyor mu diye kisa deneme."""
+    w, h = hedef["boyut"]
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-f", "lavfi",
+            "-i", f"testsrc2=s={w}x{h}:r=25:d=0.4",
+            *esitleme_kodlayici_ayari(kodlayici, hedef), "-y", cikti]
 
 
 def birlestirme_listesi(yollar):
@@ -2838,6 +3072,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
     # oldugundan gecersiz bir deger kutuda takili kalir ve ffmpeg'e gider.
     ALLOWED_VALUES = {
         "container": ["mkv", "mp4", "webm"],
+        "esitle": [True, False],
+        "esitle_ornek": ESITLE_ORNEKLER,
         "audio_bitrate": AUDIO_VALUES,
         "preset": PRESET_VALUES,
         "scale": SCALE_VALUES,
@@ -3854,13 +4090,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         self._create_metadata_card(col_right, tab_vars)
 
     # =======================================================
-    # BİRLEŞTİRME SEKMESİ (KODLAMA YOK)
+    # BİRLEŞTİRME SEKMESİ
     # =======================================================
     def create_join_tab(self, tab_name):
-        """Videolari yeniden kodlamadan uc uca ekleyen sekme."""
+        """Videolari uc uca ekler; yalniz bicimi tutmayanlar kodlanir."""
         self.tabview.add(tab_name)
         frame = self.tabview.tab(tab_name)
-        tab_vars = {"codec": "copy", "container": ctk.StringVar(value="mkv")}
+        tab_vars = {"codec": "copy", "container": ctk.StringVar(value="mkv"),
+                    "esitle": ctk.BooleanVar(value=True),
+                    "esitle_ornek": ctk.StringVar(value=ESITLE_BUYUK)}
         tab_vars.update(self._tab_meta(is_pure_cuda=False, is_vp9=False,
                                        accent=("#8e44ad", "#6c3483", "white"),
                                        supports_subs=False, is_join=True))
@@ -3870,8 +4108,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         kart = self.create_card(frame, "🔗 Birleştirilecek Videolar (sırayla)")
         kart.pack(fill="x", padx=5, pady=(0, 10))
         ctk.CTkLabel(
-            kart, text="Videolar yeniden kodlanmadan, listedeki sırayla uç uca eklenir; "
-                       "kalite aynen korunur.\nDosyaları pencereye sürükleyebilirsiniz.",
+            kart, text="Videolar listedeki sırayla uç uca eklenir. Aynı biçimdekiler yeniden "
+                       "kodlanmaz.\nDosyaları pencereye sürükleyebilirsiniz.",
             font=("Arial", 11), text_color="#AAAAAA", justify="left", anchor="w"
         ).pack(anchor="w", padx=15, pady=(0, 8))
 
@@ -3901,6 +4139,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             ctk.CTkButton(dugmeler, text=metin, width=genislik, command=komut,
                           **renk).pack(side="left", padx=3)
 
+        satir = ctk.CTkFrame(kart, fg_color="transparent")
+        satir.pack(anchor="w", padx=15, pady=(0, 8))
+        ctk.CTkCheckBox(satir, text="Farklı videoları (çözünürlük, ses…) eşitle. Örnek:",
+                        variable=tab_vars["esitle"],
+                        command=self._join_goster).pack(side="left")
+        ReadOnlyComboBox(satir, variable=tab_vars["esitle_ornek"], values=ESITLE_ORNEKLER,
+                         width=150, command=lambda _: self._join_goster()
+                         ).pack(side="left", padx=(8, 0))
+
         self.lbl_join = ctk.CTkLabel(kart, text="", font=("Arial", 12),
                                      justify="left", anchor="w", wraplength=640)
         self.lbl_join.pack(fill="x", padx=15, pady=(0, 12))
@@ -3913,6 +4160,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
     def _join_sekmesinde(self):
         return bool(self.tabs.get(self.tabview.get(), {}).get("is_join"))
+
+    def _join_plani(self, ozetler, cfg=None):
+        """Esitleme acikken (hedef, adimlar, engel); kapaliysa None."""
+        if cfg is None:
+            tab_vars = next(t for t in self.tabs.values() if t.get("is_join"))
+            cfg = {k: tab_vars[k].get() for k in ("esitle", "esitle_ornek")}
+        if not cfg.get("esitle") or not all(ozetler):
+            return None
+        return esitleme_plani(ozetler, cfg["esitle_ornek"])
 
     def _birlestirme_ozeti(self, yol):
         """Dosyanin birlestirme ozeti (onbellekli); okunamazsa None."""
@@ -4003,9 +4259,23 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return
         karar, nedenler, notlar = birlestirme_karari(ozetler)
         toplam = int(sum(o["sure"] for o in ozetler if o))
-        if karar == BIRLESTIR_ENGEL:
-            metin, renk = ("❌ Yeniden kodlamadan birleştirilemez:\n"
+        plan = self._join_plani(ozetler) if karar == BIRLESTIR_ENGEL else None
+        if plan and not plan[2]:
+            hedef, adimlar, _ = plan
+            isler = [(i, esitleme_metni(ozetler[i], hedef, a))
+                     for i, a in enumerate(adimlar) if a]
+            metin = (f"🔧 Birleştirmeden önce eşitlenecek (örnek: {hedef['ornek'] + 1}. video):\n"
+                     + self._join_nedenleri(self.join_files, isler))
+            if len(isler) < len(adimlar):
+                metin += "\n✅ Diğer videolar yeniden kodlanmaz."
+            renk = "#FFB347"
+        elif karar == BIRLESTIR_ENGEL:
+            metin, renk = ("❌ Birleştirilemez:\n"
                            + self._join_nedenleri(self.join_files, nedenler)), "#FF6B6B"
+            if plan:
+                metin += "\n" + plan[2]
+            elif all(ozetler):
+                metin += "\nYukarıdaki eşitleme kutusunu işaretlerseniz birleştirilebilir."
         else:
             metin = (f"✅ Birleştirilebilir. Toplam süre {toplam // 3600}:"
                      f"{toplam % 3600 // 60:02d}:{toplam % 60:02d}")
@@ -4046,19 +4316,27 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     "Birleştirme kodlama yapmadığı için kırpma uygulanamaz.\n\n"
                     "Kırpma alanlarını boşaltın.")
         karar, nedenler, _ = birlestirme_karari([self._birlestirme_ozeti(y) for y in dosyalar])
+        ses_ornegi = dosyalar[0]
         if karar == BIRLESTIR_ENGEL:
-            if not all(map(self._birlestirme_ozeti, dosyalar)):
+            ozetler = [self._birlestirme_ozeti(y) for y in dosyalar]
+            if not all(ozetler):
                 return ("Video Okunamadı", self._join_nedenleri(dosyalar, nedenler))
-            return ("Yeniden Kodlamadan Birleştirilemez",
-                    self._join_nedenleri(dosyalar, nedenler)
-                    + "\n\nBu dosyaları önce kodlama yapan bir sekmede aynı "
-                      "ayarlarla dönüştürün, sonra birleştirin.")
-        if cfg["container"] == "mp4" and not self.can_copy_audio(dosyalar[0], "mp4"):
+            plan = self._join_plani(ozetler, cfg)
+            if not plan or plan[2]:
+                return ("Birleştirilemez",
+                        self._join_nedenleri(dosyalar, nedenler) + "\n\n"
+                        + (plan[2] if plan else "Birleştir sekmesindeki eşitleme kutusunu "
+                                                "işaretlerseniz bu videolar birleştirilebilir."))
+            # Ses kodlanacaksa hedef hep MP4'e giren bir kodektir.
+            if plan[0]["sesler"]:
+                ses_ornegi = None
+        if (cfg["container"] == "mp4" and ses_ornegi
+                and not self.can_copy_audio(ses_ornegi, "mp4")):
             return ("Ses MP4'e Kopyalanamıyor",
                     "Bu videoların sesi MP4'e kopyalanamıyor. Konteyneri MKV seçin.")
         gerekli = sum(map(os.path.getsize, dosyalar))
-        if karar == BIRLESTIR_HAZIRLIK:
-            gerekli *= 2
+        if karar != BIRLESTIR_DOGRUDAN:
+            gerekli *= 2 if karar == BIRLESTIR_HAZIRLIK else 3
         try:
             bos = shutil.disk_usage(os.path.dirname(os.path.abspath(cfg["output_file"]))).free
         except OSError:
@@ -4068,6 +4346,66 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     f"Çıkış diskinde {gerekli / 1e9:.1f} GB boş alan gerekiyor, "
                     f"{bos / 1e9:.1f} GB var.")
         return None
+
+    def _esitleme_kodlayicisi(self, hedef, gecici):
+        """
+        WORKER THREAD. Hedef kareyi BU makinede birebir uretebilen ilk
+        kodlayici. Calismasi yetmez: av1_amf genisligi 16'nin katina tamamlar
+        (854 -> 864) ve cikti yine birlesmezdi; bunu saatler sonra ogrenmektense
+        kisa bir deneme yapilir. Hicbiri uretemezse None.
+        """
+        deneme = os.path.join(gecici, "deneme.mkv")
+        for kod in ESITLE_KODLAYICILAR[hedef["kodek"]]:
+            if self.stop_requested:
+                return None
+            sonuc, _ = self._yardimci_ffmpeg(build_match_test_command(hedef, kod, deneme))
+            o = self._birlestirme_ozeti(deneme) if sonuc == 0 else None
+            if o and (tuple(o["video"]["boyut"]), o["video"]["piksel"]) == (
+                    tuple(hedef["boyut"]), hedef["piksel"]):
+                return kod
+        return None
+
+    def _videolari_esitle(self, dosyalar, ozetler, plan, gecici):
+        """
+        WORKER THREAD. Bicimi tutmayan dosyalari ornege gore kodlar; yeni dosya
+        listesini dondurur (tutanlar yerinde kalir). Durdurulduysa None.
+        """
+        hedef, adimlar, _ = plan
+        kodlayici = None
+        if any(a and a["video"] for a in adimlar):
+            kodlayici = self._esitleme_kodlayicisi(hedef["video"], gecici)
+            if self.stop_requested:
+                return None
+            if not kodlayici:
+                b = hedef["video"]["boyut"]
+                raise BirlestirmeHatasi(
+                    f"Bu bilgisayarda {b[0]}x{b[1]} {hedef['video']['kodek']} üretebilen "
+                    "kodlayıcı bulunamadı. Örnek olarak başka bir video seçin.")
+        toplam = sum(o["sure"] for o, a in zip(ozetler, adimlar) if a) or 1.0
+        biten, sonuc = 0.0, list(dosyalar)
+        for i, (yol, o, adim) in enumerate(zip(dosyalar, ozetler, adimlar)):
+            if not adim:
+                continue
+            if self.stop_requested:
+                return None
+            self._thread_safe_log(
+                f"🔧 Eşitleniyor {i + 1}/{len(dosyalar)}: {os.path.basename(yol)} "
+                f"({esitleme_metni(o, hedef, adim)}"
+                + (f"; {kodlayici})" if adim["video"] else ")"))
+            ara = os.path.join(gecici, f"esit_{i:04d}.mkv")
+            kod, cikti = self._yardimci_ffmpeg(
+                build_match_command(yol, ara, o, hedef, adim, kodlayici),
+                ilerleme=lambda sn: self._thread_safe_progress(
+                    min(100.0, 100.0 * (biten + min(sn, o["sure"])) / toplam)))
+            if self.stop_requested:
+                return None
+            if kod != 0:
+                raise BirlestirmeHatasi(f"{os.path.basename(yol)} eşitlenemedi:\n"
+                                        + cikti.strip()[-500:])
+            biten += o["sure"]
+            sonuc[i] = ara
+        self._thread_safe_progress(0.0)
+        return sonuc
 
     def _birlestirmeyi_hazirla(self, cfg, gecici):
         """
@@ -4081,8 +4419,21 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 raise BirlestirmeHatasi(f"Video dosyası bulunamadı:\n{yol}")
         ozetler = [self._birlestirme_ozeti(y) for y in dosyalar]
         karar, nedenler, notlar = birlestirme_karari(ozetler)
+        plan = self._join_plani(ozetler, cfg) if karar == BIRLESTIR_ENGEL else None
+        if plan and not plan[2]:
+            asil = dosyalar
+            dosyalar = self._videolari_esitle(dosyalar, ozetler, plan, gecici)
+            if dosyalar is None:
+                return None
+            # Sonuca guvenilmez, OLCULUR: esitlenen dosyalar ayni karardan gecer.
+            ozetler = [self._birlestirme_ozeti(y) for y in dosyalar]
+            karar, nedenler, notlar = birlestirme_karari(ozetler)
+            if karar == BIRLESTIR_ENGEL:
+                raise BirlestirmeHatasi("Videolar eşitlenemedi:\n"
+                                        + self._join_nedenleri(asil, nedenler))
         if karar == BIRLESTIR_ENGEL:
-            raise BirlestirmeHatasi(self._join_nedenleri(dosyalar, nedenler))
+            raise BirlestirmeHatasi(self._join_nedenleri(dosyalar, nedenler)
+                                    + (f"\n\n{plan[2]}" if plan else ""))
         kodek = ozetler[0]["video"]["kodek"]
 
         girdiler = dosyalar
@@ -4099,6 +4450,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 if kod != 0:
                     raise BirlestirmeHatasi(f"{os.path.basename(yol)} hazırlanamadı:\n"
                                             + cikti.strip()[-500:])
+                if os.path.dirname(yol) == gecici:
+                    os.remove(yol)      # esitlenmis ara dosya; diski iki kez tutmasin
                 girdiler.append(ara)
                 self._thread_safe_progress(100.0 * i / len(dosyalar))
             self._thread_safe_progress(0.0)
@@ -4107,7 +4460,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         with open(liste, "w", encoding="utf-8", newline="\n") as f:
             f.write(birlestirme_listesi(girdiler))
         notlar = [f"ℹ️ {n}" for n in notlar]
-        notlar.insert(0, f"🔗 {len(dosyalar)} video yeniden kodlanmadan birleştiriliyor.")
+        notlar.insert(0, f"🔗 {len(dosyalar)} video "
+                         + ("birleştiriliyor (eşitlenenler dışında kodlama yok)."
+                            if plan else "yeniden kodlanmadan birleştiriliyor."))
         return (build_join_command(cfg, liste, kodek), notlar,
                 sum(o["sure"] for o in ozetler))
 
@@ -5277,6 +5632,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 "is_vp9": False, "is_pure_cuda": False, "codec_v": "copy",
                 "copy_audio": True, "sub_file": "", "scale": "Orijinal", "cq_val": "-",
                 "join_files": list(self.join_files),
+                "esitle": tab_vars["esitle"].get(),
+                "esitle_ornek": tab_vars["esitle_ornek"].get(),
                 "input_file": self.join_files[0] if self.join_files else "",
                 "container": tab_vars["container"].get(),
                 "output_dir": self.output_dir.get().strip(),
@@ -5936,11 +6293,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         cmd, notes = build_command(cfg, probes)
         return cmd, notes, total_duration
 
-    def _yardimci_ffmpeg(self, cmd, cwd=None):
+    def _yardimci_ffmpeg(self, cmd, cwd=None, ilerleme=None):
         """
         WORKER THREAD. Asil kodlama disindaki bir ffmpeg'i calistirir; Pause ve
         iptal dugmeleri ona da islesin diye current_process'e koyar.
-        (cikis_kodu, cikti) dondurur.
+        (cikis_kodu, cikti) dondurur. ilerleme: "-progress pipe:1" verilmis
+        komutta islenen saniyeyle cagrilir.
         """
         cmd = [FFMPEG_BIN] + cmd[1:]
         # stdin acik: iptal 'q' gonderir (bkz. _graceful_stop)
@@ -5948,7 +6306,17 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", creationflags=PENCERESIZ, cwd=cwd)
-        cikti = surec.stdout.read()
+        if ilerleme:
+            satirlar = deque(maxlen=50)
+            for satir in surec.stdout:
+                if satir.startswith("out_time_us="):
+                    if satir[12:].strip().isdigit():
+                        ilerleme(int(satir[12:]) / 1e6)
+                elif not re.match(r"[a-z0-9_]+=\s*\S*\s*$", satir):
+                    satirlar.append(satir)
+            cikti = "".join(satirlar)
+        else:
+            cikti = surec.stdout.read()
         kod = surec.wait()
         try:
             surec.stdin.close()

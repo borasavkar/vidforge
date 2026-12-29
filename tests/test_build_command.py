@@ -1685,7 +1685,7 @@ class _Kuyruk:
                 "_videolari_kuyruga_ekle", "_klasordeki_videolar",
                 "_alt_klasorde_video_var_mi", "_alt_klasor_sor",
                 "_eslesen_altyazi", "_pop_finished_job", "_join_sekmesinde",
-                "join_ekle", "join_tasi", "join_cikar", "_join_sorunu",
+                "join_ekle", "join_tasi", "join_cikar", "_join_sorunu", "_join_plani",
                 "_mevcut_ciktilar", "_build_output_path", "_cq_yi_uygula"):
         locals()[_ad] = getattr(nv.FFmpegStudioPro, _ad)
     del _ad
@@ -1984,6 +1984,99 @@ def test_birlestirme_isi_denetimi(tmp_path):
     u._birlestirme_ozeti = lambda y: nv.birlestirme_ozeti(
         _bilgi(video={"height": 480 if y == b else 720}))
     assert "2. b.mkv: çözünürlük farklı" in u._join_sorunu(c)[1]
+    esit = dict(c, esitle=True, esitle_ornek=nv.ESITLE_BUYUK)
+    assert u._join_sorunu(esit) is None
+    u._birlestirme_ozeti = lambda y: nv.birlestirme_ozeti(
+        _bilgi(video={"color_transfer": "smpte2084" if y == b else "bt709"}))
+    assert "HDR" in u._join_sorunu(esit)[1]
+
+
+# ---------------------------------------------------------------- birlestirmede esitleme
+def _plan(*bilgiler, ornek=nv.ESITLE_BUYUK):
+    oz = [nv.birlestirme_ozeti(b) for b in bilgiler]
+    return (*nv.esitleme_plani(oz, ornek), oz)
+
+
+def test_yalniz_farkli_video_kodlanir():
+    kucuk = _bilgi(video={"width": 1280, "height": 720})
+    buyuk = _bilgi(video={"width": 1920, "height": 1080})
+    hedef, adim, engel, oz = _plan(kucuk, buyuk, buyuk)
+    assert not engel and hedef["ornek"] == 1 and adim[1:] == [None, None]
+    assert adim[0] == {"video": True, "sesler": None}           # ses kopyalanir
+    assert hedef["video"]["boyut"] == (1920, 1080)
+    cmd = nv.build_match_command("a", "b", oz[0], hedef, adim[0], "hevc_amf")
+    assert cmd[cmd.index("-c") + 1] == "copy" and "scale=1920:1080" in vf_of(cmd)
+    assert not any(x.startswith("-c:a") for x in cmd)
+    assert _plan(kucuk, buyuk, ornek=nv.ESITLE_ILK)[1] == [None, {"video": True, "sesler": None}]
+    assert _plan(buyuk, kucuk, ornek=nv.ESITLE_KUCUK)[0]["video"]["boyut"] == (1280, 720)
+
+
+def test_ayni_boyuttakilerden_en_az_kodlatan_ornek_olur():
+    a, b = _bilgi(video={"codec_name": "h264"}), _bilgi(video={"codec_name": "hevc"})
+    hedef, adim, *_ = _plan(a, b, b)
+    assert hedef["video"]["kodek"] == "hevc" and [bool(x) for x in adim] == [True, False, False]
+
+
+def test_stereo_ses_mono_ornege_uydurulmaz():
+    mono = _bilgi(video={"width": 1920, "height": 1080}, ses={"channels": 1})
+    hedef, adim, *_ = _plan(mono, _bilgi())
+    assert hedef["ornek"] == 0 and hedef["sesler"][0]["kanal"] == 2
+    assert adim == [{"video": False, "sesler": [(0, True)]}, {"video": True, "sesler": None}]
+
+
+def test_yuvarlama_kaynakli_piksel_orani_kare_sayilir():
+    assert _karar(_bilgi(), _bilgi(video={"sample_aspect_ratio": "1280:1281"}))[0] \
+        == nv.BIRLESTIR_DOGRUDAN
+    assert nv._sar_sadelestir("16:15") == "16:15" and nv._sar_sadelestir("0:1") == "1:1"
+
+
+def test_yalniz_ses_farkliysa_goruntuye_dokunulmaz():
+    hedef, adim, _, oz = _plan(_bilgi(), _bilgi(ses={"sample_rate": "44100"}), _bilgi(sira="v"),
+                               _bilgi(sira="vaa"), ornek=nv.ESITLE_ILK)
+    assert hedef["video"] is None and not any(a and a["video"] for a in adim)
+    assert adim[0]["sesler"] == [(0, False), (0, False)]        # ikinci iz: ilkinin kopyasi
+    assert adim[1]["sesler"] == [(0, True), (0, True)]
+    assert adim[2]["sesler"] == [(None, True), (None, True)] and adim[3] is None
+    cmd = nv.build_match_command("a", "b", oz[2], hedef, adim[2], None)
+    assert "-vf" not in cmd and cmd.count("1:a:0") == 2 and "anullsrc" in " ".join(cmd)
+
+
+@pytest.mark.parametrize("video,kodek,boyut", [
+    (dict(codec_name="vp9"), "h264", None),
+    (dict(codec_name="vp9", pix_fmt="yuv420p10le"), "hevc", None),
+    (dict(codec_name="h264", pix_fmt="yuv420p10le"), "hevc", None),
+    (dict(codec_name="h264", pix_fmt="yuv410p"), "h264", None),
+    (dict(width=1920, height=1080, side_data_list=[{"rotation": -90}]), "h264", (1080, 1920)),
+    (dict(width=720, height=576, sample_aspect_ratio="16:15"), "h264", (768, 576)),
+])
+def test_uretilemeyen_bicimde_standart_hedef(video, kodek, boyut):
+    v = nv.birlestirme_ozeti(_bilgi(video=dict({"pix_fmt": "yuv420p"}, **video)))["video"]
+    h = nv.esitleme_video_hedefi(v)
+    assert h["kodek"] == kodek and (h["sar"], h["donme"]) == ("1:1", 0)
+    assert boyut is None or h["boyut"] == boyut
+
+
+@pytest.mark.parametrize("boyut,ek,filtre", [
+    ((1280, 720), {}, "scale=1920:1080"),
+    ((854, 480), {}, "scale=1920:1080"),                        # yuvarlama farki: kenarlik yok
+    ((640, 480), {}, "pad=1920:1080:240:0"),
+    ((1920, 800), {}, "pad=1920:1080:0:140"),
+    ((1920, 1080), {"side_data_list": [{"rotation": 90}]}, "scale=606:1080"),
+])
+def test_oran_bozulmadan_sigdirilir(boyut, ek, filtre):
+    h = nv.esitleme_video_hedefi(nv.birlestirme_ozeti(
+        _bilgi(video={"width": 1920, "height": 1080}))["video"])
+    v = nv.birlestirme_ozeti(_bilgi(video=dict(width=boyut[0], height=boyut[1], **ek)))["video"]
+    vf = nv.esitleme_filtresi(v, h)
+    assert filtre in vf and ("pad=" in vf) == ("pad=" in filtre or "606" in filtre)
+
+
+def test_sd_renk_matrisi_donusturulur():
+    h = nv.esitleme_video_hedefi(nv.birlestirme_ozeti(_bilgi(video={
+        "width": 1920, "height": 1080, "color_space": "bt709"}))["video"])
+    vf = nv.esitleme_filtresi(nv.birlestirme_ozeti(
+        _bilgi(video={"width": 640, "height": 480}))["video"], h)
+    assert "in_color_matrix=smpte170m:out_color_matrix=bt709" in vf
 
 
 # ---------------------------------------------------------------- videoya gore CQ
