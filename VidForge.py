@@ -31,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.6.2"
+SURUM = "2.7.0"
 
 
 def surum_metni():
@@ -1872,10 +1872,23 @@ def build_remux_command(cfg, probes):
 #
 # Yontem: videonun farkli yerlerinden kisa ornekler, kodlayiciya giden haliyle
 # KAYIPSIZ kaydedilir; is icin secilen kodlayici ve ayarlarla farkli CQ'larda
-# kodlanip VMAF ile karsilastirilir. HER ornegin ortalamasi hedefi tutmali:
-# genel ortalama, bozulan zor bir sahneyi kolay sahnelerin arkasina saklar.
+# kodlanip VMAF ile karsilastirilir. Iki kosul birden aranir: genel ortalama
+# HEDEFI, en zor ornek de TABANI tutmali. Yalniz ortalamaya bakmak bozulan zor
+# bir sahneyi kolay sahnelerin arkasina saklar.
+#
+# ARSIV HEDEFI NEDEN 95/93: once "en zor ornek bile 96" araniyordu ve GEREKSIZ SIKIYDI.
+# OLCULDU (2026-12-29, 1080p AV1 1.3 Mbps kaynak -> 720p, av1_amf):
+#     CQ     ortalama   en zor   kbps
+#     56       97.8      96.2    1342   (eski secim: dosya kaynak kadar cikti)
+#     90       95.5      93.7     854
+#     120      91.9      89.6     546
+#     151      84.9      81.9     337   (tablonun ust ucu; bu videoda bozuk)
 CQ_ARA_ETIKET = "Oto"        # olcum bitene kadar CQ yerine duran deger
-CQ_ARA_HEDEF_VMAF = 96.0     # CQ_RANGES alt uclariyla ayni temel
+# Arayuzdeki ad -> (orneklerin ortalamasi, en zor ornek) icin en dusuk VMAF.
+# "Kucuk dosya" CQ_RANGES ust uclarinin temelidir (~90): kayip dikkatli
+# bakinca secilir, ama tablodan farkli olarak bu videoda OLCULEREK tutulur.
+CQ_ARA_ARSIV, CQ_ARA_KUCUK = "Arşiv", "Küçük dosya"
+CQ_ARA_HEDEFLER = {CQ_ARA_ARSIV: (95.0, 93.0), CQ_ARA_KUCUK: (90.0, 87.0)}
 CQ_ARA_ORNEK_SN = 2.0
 
 
@@ -1910,7 +1923,7 @@ def cq_arama_siniri(codec, scale, kaynak_boyut=None):
     return 1, ust, alt
 
 
-def en_yuksek_cq(olc, alt, ust, ilk, hedef=CQ_ARA_HEDEF_VMAF):
+def en_yuksek_cq(olc, alt, ust, ilk, hedef):
     """
     olc(cq) puani hedefin altina dusmeyen en yuksek CQ. (cq, puan) dondurur;
     alt sinir bile yetmezse (None, puan). Puan CQ arttikca duser varsayilir.
@@ -1939,6 +1952,14 @@ def en_yuksek_cq(olc, alt, ust, ilk, hedef=CQ_ARA_HEDEF_VMAF):
             cq = min(ust, gecen[0] + max(1, (ust - alt) // 4))
         else:
             cq = max(alt, kalan[0] - max(1, (ust - alt) // 4))
+
+
+def cq_puani(puanlar, hedef, taban):
+    """
+    Ornek puanlarini tek sayiya indirir: ortalama hedefi VE en zor ornek
+    tabani tutuyorsa >= hedef. Hangisi daha zorlaniyorsa o belirler.
+    """
+    return min(sum(puanlar) / len(puanlar), min(puanlar) + hedef - taban)
 
 
 def goruntu_degisiyor_mu(cfg):
@@ -2328,6 +2349,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         self.name_with_cq = ctk.BooleanVar(value=True)
         # Tum kodlayici sekmelerinde ORTAK (bkz. _cq_ara_salteri).
         self.cq_ara = ctk.BooleanVar(value=False)
+        self.cq_hedef = ctk.StringVar(value=CQ_ARA_ARSIV)
         self.trim_start = ctk.StringVar(value="")
         self.trim_end = ctk.StringVar(value="")
 
@@ -2854,11 +2876,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
     def _cq_ara_salteri(self, kart):
         """CQ kadraninin altindaki "videoya gore bul" salteri."""
-        ctk.CTkCheckBox(kart, text="Videoya göre bul (arşiv)", variable=self.cq_ara,
-                        command=self._refresh_all_cq_displays
-                        ).pack(anchor="w", padx=15, pady=(0, 2))
-        ctk.CTkLabel(kart, text="Dönüştürmeden önce kısa örneklerle kaliteyi ölçer,\n"
-                                "koruyan en yüksek değeri seçer. Ek süre alır.",
+        satir = ctk.CTkFrame(kart, fg_color="transparent")
+        satir.pack(anchor="w", padx=15, pady=(0, 2))
+        ctk.CTkCheckBox(satir, text="Videoya göre bul:", variable=self.cq_ara,
+                        command=self._refresh_all_cq_displays).pack(side="left")
+        ReadOnlyComboBox(satir, variable=self.cq_hedef, values=list(CQ_ARA_HEDEFLER),
+                         width=130).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(kart, text="Kısa örneklerle kaliteyi ölçer, hedefi tutan en yüksek\n"
+                                "değeri seçer; ek süre alır. Arşiv: fark görülmez.\n"
+                                "Küçük dosya: dikkatli bakınca fark seçilebilir.",
                      font=("Arial", 10, "italic"), text_color="gray",
                      justify="left", anchor="w").pack(anchor="w", padx=15, pady=(0, 10))
 
@@ -5091,6 +5117,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             "ffmpeg_klasoru": self.ffmpeg_dir.get(),
             "ada_cq_ekle": self.name_with_cq.get(),
             "cq_videoya_gore": self.cq_ara.get(),
+            "cq_hedefi": self.cq_hedef.get(),
             "renk_profili": self.color_preset.get(),
             "parlaklik": self.val_brightness.get(),
             "kontrast": self.val_contrast.get(),
@@ -5148,6 +5175,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             resolve_tools(ffmpeg_kl)
         ata(self.name_with_cq, data.get("ada_cq_ekle"))
         ata(self.cq_ara, data.get("cq_videoya_gore"), [True, False])
+        ata(self.cq_hedef, data.get("cq_hedefi"), CQ_ARA_HEDEFLER)
         ata(self.color_preset, data.get("renk_profili"),
             ["Varsayılan (Devre Dışı)", "Karanlık Video Kurtarma", "Özel Ayarlar"])
         for var, anahtar in ((self.val_brightness, "parlaklik"), (self.val_contrast, "kontrast"),
@@ -5471,6 +5499,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         if self.cq_ara.get() and not is_remux:
             cfg["cq_ara"] = True
+            cfg["cq_hedef"] = self.cq_hedef.get()
             cfg["cq_val"] = CQ_ARA_ETIKET      # gercek deger _cq_bul'da konur
 
         cfg["output_file"] = self._build_output_path(cfg)
@@ -5956,10 +5985,15 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         kodek = "libvpx-vp9" if cfg["is_vp9"] else cfg["codec_v"]
         boyut = self.get_video_resolution(kaynak)
         alt, ust, ilk = cq_arama_siniri(kodek, cfg["scale"], boyut if all(boyut) else None)
+        hedef, taban = CQ_ARA_HEDEFLER[cfg["cq_hedef"]]
+        kucuk = cfg["cq_hedef"] == CQ_ARA_KUCUK
+        if kucuk:
+            ilk = ust           # bandin ust ucu bu hedefin tahminidir (VMAF ~90)
         ornekler = ornek_konumlari(parse_time(cfg.get("trim_start")) or 0.0, sure)
         bicim = cq_referans_bicimi(cfg, probes.get("pix_fmt", ""))
         self._thread_safe_eta("CQ aranıyor…")
-        self._thread_safe_log(f"🎯 Bu video için en uygun CQ aranıyor ({len(ornekler)} örnek)...")
+        self._thread_safe_log(f"🎯 Bu video için en uygun CQ aranıyor (hedef: {cfg['cq_hedef']}, "
+                              f"{len(ornekler)} örnek)...")
 
         def calistir(cmd, is_adi):
             kod, cikti = self._yardimci_ffmpeg(cmd, cwd=gecici)
@@ -6000,7 +6034,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             ref_boyut = self.get_video_resolution(os.path.join(gecici, "ref.mkv"))
 
             # --- ARAMA ---
-            baytlar = {}
+            baytlar, kalite = {}, {}
 
             def olc(cq):
                 if not (calistir(build_cq_encode_command(cfg, probes, "ref.mkv", cq, "o.mkv"),
@@ -6016,12 +6050,14 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                                         "kodlanan kare sayısı tutmuyor "
                                         f"({sum(kareler)} / {len(puanlar)}).")
                 baytlar[cq] = os.path.getsize(os.path.join(gecici, "o.mkv"))
-                puan = min(ornek_puanlari(puanlar, kareler))
-                self._thread_safe_log(f"   CQ {cq}: kalite {puan:.1f} (en zor örnekte)")
-                return puan
+                ornek = ornek_puanlari(puanlar, kareler)
+                kalite[cq] = (f"kalite ortalama {sum(ornek) / len(ornek):.1f}, "
+                              f"en zor örnek {min(ornek):.1f}")
+                self._thread_safe_log(f"   CQ {cq}: {kalite[cq]}")
+                return cq_puani(ornek, hedef, taban)
 
             try:
-                cq, puan = en_yuksek_cq(olc, alt, ust, ilk)
+                cq, _ = en_yuksek_cq(olc, alt, ust, ilk, hedef)
             except Durduruldu:
                 return None
         finally:
@@ -6030,20 +6066,22 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         if cq is None:
             raise CqAramaHatasi(
-                f"Bu videoda hedef kalite tutturulamadı (CQ {alt} bile {puan:.1f}, "
-                f"hedef {CQ_ARA_HEDEF_VMAF:.0f}). Video dönüştürülmedi.\n\n"
+                f"Bu videoda hedef kalite tutturulamadı (CQ {alt} bile yetmedi: "
+                f"{kalite[alt]}). Video dönüştürülmedi.\n\n"
                 "Kaynağı olduğu gibi saklayın ya da 'Videoya göre bul' şalterini "
                 "kapatıp değeri elle seçin.")
         kaynak_bayt = self._kaynak_video_bayti(kaynak, kullanilan)
         oran = baytlar[cq] / kaynak_bayt if kaynak_bayt else None
         if oran is not None and oran >= 1 and not goruntu_degisiyor_mu(cfg):
             raise CqAramaHatasi(
-                "Bu video kalitesi korunarak küçültülemiyor: örneklerde yeni "
+                f"Bu video '{cfg['cq_hedef']}' kalitesinde küçültülemiyor: örneklerde yeni "
                 f"görüntünün boyutu kaynağa göre %{oran * 100:.0f} çıktı. Video dönüştürülmedi.\n\n"
-                "Arşiv için kaynağı olduğu gibi saklayın. Yine de dönüştürmek "
-                "isterseniz 'Videoya göre bul' şalterini kapatın.")
+                "Kaynak zaten iyi sıkıştırılmış; olduğu gibi saklayın. Yine de "
+                "dönüştürmek isterseniz "
+                + ("" if kucuk else f"hedefi '{CQ_ARA_KUCUK}' yapın ya da ")
+                + "'Videoya göre bul' şalterini kapatın.")
         self._thread_safe_log(
-            f"✅ Seçilen CQ: {cq} (kalite {puan:.1f}, hedef {CQ_ARA_HEDEF_VMAF:.0f})"
+            f"✅ Seçilen CQ: {cq} ({kalite[cq]})"
             + (f"; örneklerde görüntü boyutu kaynağa göre %{oran * 100:.0f}" if oran else ""))
         return cq
 

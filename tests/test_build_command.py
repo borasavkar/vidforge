@@ -1993,21 +1993,21 @@ def test_cq_aramasi_hedefi_tutan_en_yuksek_degeri_bulur(gercek):
 
     def olc(cq):
         denenen.append(cq)
-        return 96.0 + (gercek - cq) * 0.1
-    cq, puan = nv.en_yuksek_cq(olc, 1, 138, 96)
-    assert gercek - 1 <= cq <= gercek and puan >= 96.0
+        return 95.0 + (gercek - cq) * 0.1
+    cq, puan = nv.en_yuksek_cq(olc, 1, 138, 96, 95.0)
+    assert gercek - 1 <= cq <= gercek and puan >= 95.0
     assert len(denenen) == len(set(denenen)) <= 9      # her deneme bir kodlama
 
 
 def test_cq_aramasi_kucuk_olcekte_tam_degeri_bulur():
     for gercek in range(1, 33):
-        cq, _ = nv.en_yuksek_cq(lambda c: 96.0 + (gercek - c) * 0.9, 1, 32, 27)
+        cq, _ = nv.en_yuksek_cq(lambda c: 95.0 + (gercek - c) * 0.9, 1, 32, 27, 95.0)
         assert cq == gercek
 
 
 def test_cq_aramasi_ust_siniri_asmaz_ve_tutmayani_bildirir():
-    assert nv.en_yuksek_cq(lambda c: 99.0, 1, 138, 96) == (138, 99.0)
-    assert nv.en_yuksek_cq(lambda c: 80.0, 1, 138, 96) == (None, 80.0)
+    assert nv.en_yuksek_cq(lambda c: 99.0, 1, 138, 96, 95.0) == (138, 99.0)
+    assert nv.en_yuksek_cq(lambda c: 80.0, 1, 138, 96, 95.0) == (None, 80.0)
 
 
 @pytest.mark.parametrize("sure,adet", [(7200, 12), (1200, 6), (60, 6), (12, 6), (1, 1)])
@@ -2020,6 +2020,21 @@ def test_ornekler_videonun_icinde_kalir(sure, adet):
 
 def test_ornek_puanlari_zor_sahneyi_ayri_tutar():
     assert nv.ornek_puanlari([99] * 4 + [90] * 2, [4, 2]) == [99, 90]
+
+
+@pytest.mark.parametrize("ad", list(nv.CQ_ARA_HEDEFLER))
+def test_cq_puani_iki_kosulu_birden_arar(ad):
+    hedef, taban = nv.CQ_ARA_HEDEFLER[ad]
+    assert nv.cq_puani([hedef + 2, hedef + 2, taban], hedef, taban) >= hedef
+    assert nv.cq_puani([99, 99, 99, taban - 0.1], hedef, taban) < hedef   # zor sahne bozuk
+    assert nv.cq_puani([hedef - 0.1] * 4, hedef, taban) < hedef           # ortalama dusuk
+
+
+def test_kucuk_dosya_hedefi_arsivden_gevsektir():
+    arsiv, kucuk = (nv.CQ_ARA_HEDEFLER[a] for a in (nv.CQ_ARA_ARSIV, nv.CQ_ARA_KUCUK))
+    assert kucuk[0] < arsiv[0] and kucuk[1] < arsiv[1]
+    bul = lambda h: nv.en_yuksek_cq(lambda c: 100 - c * 0.08, 1, 138, 96, h[0])[0]
+    assert bul(kucuk) > bul(arsiv)
 
 
 def test_cq_deneme_kodlamasi_isin_ayarlarini_kullanir():
