@@ -31,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.8.0"
+SURUM = "2.9.0"
 
 
 def surum_metni():
@@ -690,7 +690,8 @@ AMF_EXTRA_HW_FRAMES = "10"
 
 # Tam GPU hattinda kare AMF yuzeyinde kalir; bu filtrelerin AMF karsiligi yok
 # ve zinciri kirar. Istenirse kullaniciya soylenip ATLANIR.
-AMF_TAMGPU_DESTEKLENMEYEN = ("renk filtresi", "taraklanma giderme", "altyazı gömme")
+AMF_TAMGPU_DESTEKLENMEYEN = ("renk filtresi", "temizlik / otomatik renk",
+                             "taraklanma giderme", "altyazı gömme")
 
 # sr_amf = AMD'nin donanimsal HQ buyutmesi (ffmpeg -h filter=sr_amf).
 #
@@ -1016,6 +1017,107 @@ def color_filter_of(cfg):
     return ""
 
 
+# =======================================================
+# RESTORASYON (TEMIZLIK + OTOMATIK RENK)
+# =======================================================
+# OLCULDU (2026-12-29, 640x480 VHS aktarimi, 450 kare, yalniz filtre):
+#     Hafif 0.4 sn | Orta 1.0 sn | nlmeans'li "guclu" 23 sn
+# nlmeans yaprak/toprak ayrintisini da sildigi icin "guclu" duzey EKLENMEDI.
+# deblock 8x8 izgaraya bakar; bu yuzden temizlik OLCEKLEMEDEN ONCE yapilir.
+KAPALI = "Kapalı"
+TEMIZLIK_SECENEKLERI = {
+    KAPALI: [],
+    "Hafif": ["hqdn3d=1.5:4:4:6"],
+    "Orta": ["deblock=filter=weak:block=8", "hqdn3d=2.5:6:6:9"],
+}
+TEMIZLIK_KESKINLIK = {"Orta": "cas=0.3"}     # en sonda: once olcek ve renk
+# Ortalama rengi griye cekme payi. 1.0 KULLANILMAZ: orman, deniz, gun batimi
+# gibi gercekten tek renge calan sahneler griye boyanirdi.
+OTO_RENK_SECENEKLERI = {KAPALI: 0.0, "Hafif": 0.5, "Normal": 0.75}
+OTO_RENK_ESIK = 0.03          # bundan kucuk sapma goze gorunmez, dokunulmaz
+RENK_MATRISLERI = frozenset({"bt709", "smpte170m", "bt470bg", "fcc", "smpte240m", "bt2020nc"})
+
+
+def restorasyon_acik(cfg):
+    """Temizlik ya da otomatik renk bu is icin secili mi?"""
+    return (cfg.get("temizlik", KAPALI) != KAPALI
+            or cfg.get("oto_renk", KAPALI) != KAPALI)
+
+
+def renk_sapmasi(kareler):
+    """
+    RGB24 karelerden (kirmizi/yesil, mavi/yesil) oranlarinin ortancasi; veri
+    yetmezse None. Siyah kenarlar ve patlamis beyazlar sayilmaz: ikisi de
+    kaymayi oldugundan kucuk gosterir. Kare basina oranin ORTANCASI alinir ki
+    araya giren bir jenerik ya da tek renkli sahne sonucu suruklemesin.
+    """
+    oranlar = []
+    for kare in kareler:
+        t, n = [0, 0, 0], 0
+        for i in range(0, len(kare) - 2, 3):
+            p = kare[i:i + 3]
+            if max(p) > 24 and max(p) < 250:
+                n += 1
+                for k in range(3):
+                    t[k] += p[k]
+        if n * 3 >= len(kare) * 0.1 and min(t) > 0:
+            oranlar.append((t[0] / t[1], t[2] / t[1]))
+    if not oranlar:
+        return None
+    return tuple(sorted(o[k] for o in oranlar)[len(oranlar) // 2] for k in (0, 1))
+
+
+def renk_kazanclari(sapma, guc):
+    """Sapmayi `guc` oraninda gideren (r, g, b) carpanlari; gereksizse None."""
+    if not sapma or not guc:
+        return None
+    ort = (sapma[0], 1.0, sapma[1])
+    ham = [min(2.0, max(0.5, (1 / o) ** guc)) for o in ort]
+    # Parlaklik degismesin: yalniz renk duzeltilir.
+    agirlik = (0.299, 0.587, 0.114)
+    k = (sum(a * o for a, o in zip(agirlik, ort))
+         / sum(a * o * h for a, o, h in zip(agirlik, ort, ham)))
+    kazanc = tuple(round(h * k, 4) for h in ham)
+    return kazanc if max(abs(x - 1) for x in kazanc) >= OTO_RENK_ESIK else None
+
+
+def _kazanc_egrisi(g):
+    """
+    Bir kanalin curves noktalari. Duz carpan patlamis beyaz gokyuzunu SARIYA
+    boyuyordu (kirpilmis beyazin rengi zaten kayip); egri parlak uca dogru
+    beyaza donuyor. Alt uctaki sik noktalar pchip'i dogrusal tutar: yalniz uc
+    noktayla golgeler kahverengiye kayiyordu (ikisi de goruntuyle denendi).
+    """
+    if g > 1:
+        noktalar = [(x / 10, x / 10 * g) for x in range(1, 7) if x / 10 * g < 0.85]
+        noktalar.append((0.75, 0.75 * (1 + (g - 1) * 0.75)))
+        noktalar = [(x, y) for x, y in noktalar if y < 0.95] + [(1, 1)]
+    else:
+        noktalar = [(x / 10, x / 10 * g) for x in range(1, 9)] + [(1, 1 - (1 - g) * 0.4)]
+    return " ".join(f"{x:g}/{y:.4f}" for x, y in [(0, 0)] + noktalar)
+
+
+def oto_renk_filtresi(cfg, probes):
+    """Olculen kazanci uygulayan filtre dizisi; olcum yoksa bos liste."""
+    kazanc = probes.get("renk_kazanci")
+    if not kazanc or cfg.get("oto_renk", KAPALI) == KAPALI:
+        return []
+    # Gidis ve donus AYNI matrisle yapilir; etiketsiz kaynak ciktida BT.709
+    # damgalandigi icin (bkz. renk_etiketi_filtresi) onda da BT.709 kullanilir.
+    matris = probes.get("matris")
+    if probes.get("renk_etiketsiz") or matris not in RENK_MATRISLERI:
+        matris = "bt709"
+    on_bit = cfg.get("ten_bit") and not cfg.get("is_vp9")
+    r, g, b = map(_kazanc_egrisi, kazanc)
+    aralik = "pc" if probes.get("tam_aralik") else "tv"
+    return [f"scale=in_color_matrix={matris}", f"format={'gbrp10le' if on_bit else 'gbrp'}",
+            f"curves=interp=pchip:r='{r}':g='{g}':b='{b}'",
+            f"scale=out_color_matrix={matris}:out_range={aralik}",
+            f"format={'yuv420p10le' if on_bit else 'yuv420p'}",
+            # swscale smpte170m'i bt470bg diye etiketliyor (matris ayni).
+            f"setparams=colorspace={matris}"]
+
+
 def cuda_color_roundtrip_ok(pix_fmt):
     """
     CUDA karesini renk filtresi icin RAM'e indirip geri yuklemek mumkun mu?
@@ -1185,6 +1287,8 @@ def build_filters(cfg, probes):
         atlanan = []
         if color_filter_of(cfg):
             atlanan.append("renk filtresi")
+        if restorasyon_acik(cfg):
+            atlanan.append("temizlik / otomatik renk")
         if cfg["use_bwdif"]:
             atlanan.append("taraklanma giderme")
         if cfg["sub_file"]:
@@ -1198,6 +1302,13 @@ def build_filters(cfg, probes):
 
     if cfg["use_bwdif"]:
         vf_filters.append("yadif_cuda" if cuda_frames else "bwdif")
+
+    # Restorasyon filtreleri CPU'da calisir; bu isler CUDA karesiyle gelmez
+    # (bkz. _kodlama_komutu).
+    temizlik = cfg.get("temizlik", KAPALI)
+    if temizlik != KAPALI:
+        vf_filters.extend(TEMIZLIK_SECENEKLERI[temizlik])
+        notes.append(f"🧹 Temizlik açık: {temizlik}.")
 
     if cfg["scale"] != "Orijinal":
         w = SCALE_MAP.get(cfg["scale"])
@@ -1216,6 +1327,16 @@ def build_filters(cfg, probes):
     if cuda_frames and not cfg["ten_bit"] and not cfg["is_vp9"]:
         vf_filters.append("scale_cuda=format=nv12")
 
+    oto_renk = oto_renk_filtresi(cfg, probes)
+    if oto_renk:
+        vf_filters.extend(oto_renk)
+        notes.append("🎨 Otomatik renk düzeltme: kırmızı x%.2f, yeşil x%.2f, mavi x%.2f."
+                     % probes["renk_kazanci"])
+    elif cfg.get("oto_renk", KAPALI) != KAPALI:
+        notes.append("ℹ️ Otomatik renk düzeltme uygulanmadı: "
+                     + ("HDR videoda desteklenmiyor." if probes.get("hdr")
+                        else "belirgin bir renk kayması ölçülmedi."))
+
     color_filter = color_filter_of(cfg)
 
     if color_filter:
@@ -1228,6 +1349,9 @@ def build_filters(cfg, probes):
             vf_filters.extend(["hwdownload", f"format={dl_fmt}", color_filter, "hwupload_cuda"])
         else:
             vf_filters.append(color_filter)
+
+    if temizlik in TEMIZLIK_KESKINLIK:
+        vf_filters.append(TEMIZLIK_KESKINLIK[temizlik])
 
     if not cfg["is_pure_cuda"] and cfg["sub_file"]:
         vf_filters.append(f"subtitles={escape_filter_path(cfg['sub_file'])}")
@@ -1294,7 +1418,12 @@ def _kodlayiciya_giden_kare(cfg, probes, zaman=None):
 
 def build_preview_command(cfg, probes, cikti_png, zaman=None):
     """Tek karelik onizleme komutu."""
-    return (_kodlayiciya_giden_kare(cfg, probes, zaman)
+    # Temizlik onceki karelere de bakar; tek kareyle onizleme ciktidan daha
+    # kirli gorunurdu. Yarim saniye once baslanip o kisim atilir.
+    on = 0.5 if (cfg.get("temizlik", KAPALI) != KAPALI and not cfg.get("tam_gpu")
+                 and zaman and zaman > 0.5) else 0
+    return (_kodlayiciya_giden_kare(cfg, probes, zaman - on if on else zaman)
+            + (["-ss", str(on)] if on else [])
             + ["-frames:v", "1", "-y", cikti_png])
 
 
@@ -1339,7 +1468,10 @@ def build_command(cfg, probes):
             f"ℹ️ Kaynak zaten {cfg.get('source_resolution', '?')}; "
             "seçilen hedef daha büyük olduğu için ölçekleme atlandı (büyütme kapalı)."
         )
-    if is_pure_cuda and not cuda_frames:
+    if is_pure_cuda and restorasyon_acik(cfg):
+        notes.append("ℹ️ Temizlik / otomatik renk CPU'da çalışır; kodlama yine "
+                     "GPU'da (NVENC) yapılacak.")
+    elif is_pure_cuda and not cuda_frames:
         notes.append("⚠️ Bu kaynağı donanımsal kod çözücü (NVDEC) desteklemiyor. "
                      "Filtreler CPU üzerinde çalışacak, kodlama yine GPU'da (NVENC) yapılacak.")
     if is_pure_cuda and sub_file:
@@ -1855,7 +1987,8 @@ def build_remux_command(cfg, probes):
         notes.append("ℹ️ MP4 altyazıyı mov_text olarak tutar: stil/renk bilgisi "
                      "korunmaz ve bazı oynatıcılar bu izi göstermez. "
                      "Uyumluluk için MKV önerilir.")
-    if cfg["scale"] != "Orijinal" or color_filter_of(cfg) or cfg.get("use_bwdif"):
+    if (cfg["scale"] != "Orijinal" or color_filter_of(cfg) or cfg.get("use_bwdif")
+            or restorasyon_acik(cfg)):
         notes.append("ℹ️ Ölçekleme / renk / taraklanma ayarları bu modda "
                      "UYGULANMADI: hepsi yeniden kodlama gerektirir.")
 
@@ -1965,7 +2098,7 @@ def cq_puani(puanlar, hedef, taban):
 def goruntu_degisiyor_mu(cfg):
     """Is, kodek disinda da bir sey degistiriyor mu (olcek, kirpma, renk...)."""
     return bool(cfg["scale"] != "Orijinal" or cfg["use_bwdif"] or cfg["sub_file"]
-                or cfg.get("amf_frc") or color_filter_of(cfg)
+                or cfg.get("amf_frc") or color_filter_of(cfg) or restorasyon_acik(cfg)
                 or parse_time(cfg.get("trim_start")) or parse_time(cfg.get("trim_end")))
 
 
@@ -1996,7 +2129,8 @@ def build_cq_encode_command(cfg, probes, referans, cq, cikti):
         cfg, input_file=referans, output_file=cikti, cq_val=str(cq), container="mkv",
         # Goruntu islemleri referansa zaten uygulandi.
         scale="Orijinal", use_bwdif=False, sub_file="", trim_start="", trim_end="",
-        color_preset="", tam_gpu=False, amf_sr=False, amf_frc=False,
+        color_preset="", temizlik=KAPALI, oto_renk=KAPALI,
+        tam_gpu=False, amf_sr=False, amf_frc=False,
         ten_bit=bicim == "yuv420p10le", is_pure_cuda=False, hwaccel="",
         copy_audio=True, ses_temizle=False, meta_title="", meta_artist="",
         meta_album="", meta_grouping="")
@@ -2589,6 +2723,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
 
         # --- GÖRÜNTÜ VE RENK DEĞİŞKENLERİ ---
         self.color_preset = ctk.StringVar(value="Varsayılan (Devre Dışı)")
+        # BILEREK kaydedilmez, her acilista kapali gelir: acik unutulursa
+        # saglam videolarin ayrintisini sessizce silerdi.
+        self.temizlik = ctk.StringVar(value=KAPALI)
+        self.oto_renk = ctk.StringVar(value=KAPALI)
         self.val_brightness = ctk.DoubleVar(value=0.0)
         self.val_contrast = ctk.DoubleVar(value=1.0)
         self.val_saturation = ctk.DoubleVar(value=1.0)
@@ -2734,8 +2872,19 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         ctk.CTkButton(frame_trim, text="🖼️ Önizleme", width=110,
                       command=self.show_preview_frame).pack(side="left", padx=(12, 0))
 
+        satir = ctk.CTkFrame(inner_color, fg_color="transparent")
+        satir.grid(row=1, column=0, columnspan=3, padx=15, pady=5, sticky="w")
+        for metin, var, secenekler in (
+                ("🧹 Temizlik:", self.temizlik, TEMIZLIK_SECENEKLERI),
+                ("🎨 Otomatik renk:", self.oto_renk, OTO_RENK_SECENEKLERI)):
+            ctk.CTkLabel(satir, text=metin).pack(side="left", padx=(0, 6))
+            ReadOnlyComboBox(satir, variable=var, values=list(secenekler),
+                             width=110).pack(side="left", padx=(0, 18))
+        ctk.CTkLabel(satir, text="Eski videolar için; önce Önizleme'ye bakın.",
+                     font=("Arial", 11), text_color="#AAAAAA").pack(side="left")
+
         self.frame_sliders = ctk.CTkFrame(inner_color, fg_color="transparent")
-        self.frame_sliders.grid(row=1, column=0, columnspan=3, sticky="we", padx=10, pady=5)
+        self.frame_sliders.grid(row=2, column=0, columnspan=3, sticky="we", padx=10, pady=5)
         self.frame_sliders.grid_remove() 
 
         # Brightness (-1.0 to 1.0)
@@ -3895,7 +4044,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                                   text_color="#FFA500", anchor="w")
         lbl_hq_not.pack(anchor="w", padx=15, pady=(0, 8))
         ctk.CTkLabel(kart_salter,
-                     text="Bu sekmede altyazı gömme, renk filtresi ve taraklanma "
+                     text="Bu sekmede altyazı gömme, renk filtresi, temizlik ve taraklanma "
                           "giderme YOKTUR: kare GPU'da kaldığı için bunların AMF "
                           "karşılığı yok. Gerekiyorsa AV1/H.265/H.264 (AMD) "
                           "sekmelerini kullanın. Seçtiğiniz çözünürlük kaynaktan "
@@ -4883,7 +5032,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             try:
                 probes = {
                     "cuda_frames": (self.can_use_cuda_frames(cfg["input_file"])
-                                    if cfg["is_pure_cuda"] else False),
+                                    if cfg["is_pure_cuda"]
+                                    and not restorasyon_acik(cfg) else False),
+                    **self._renk_olcumu(cfg, onizleme=True),
                     "pix_fmt": self.get_video_pix_fmt(cfg["input_file"]),
                     # Kodlamadaki BT.709 damgasi onizlemede de olmali; yoksa
                     # "onizleme = cikti" sozu etiketsiz kaynaklarda bozulur.
@@ -5263,6 +5414,43 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         return (v.get("color_range") == "pc"
                 or str(v.get("pix_fmt", "")).startswith("yuvj"))
 
+    def _renk_olcumu(self, cfg, onizleme=False):
+        """
+        WORKER THREAD. Otomatik renk icin gereken probe degerleri. Kazanc TUM
+        video icin birdir: kare kare duzeltmek sahne icinde renk oynatirdi.
+        """
+        guc = OTO_RENK_SECENEKLERI.get(cfg.get("oto_renk", KAPALI), 0.0)
+        if not guc or cfg.get("tam_gpu") or cfg.get("is_remux"):
+            return {}
+        yol = cfg["input_file"]
+        v = self._ilk_akis(yol, "video")
+        if v.get("color_transfer") in HDR_TRANSFERLER:
+            return {"hdr": True}
+        toplam = self.get_video_duration(yol)
+        bas = parse_time(cfg.get("trim_start")) or 0.0
+        sure = islenecek_sure(toplam, cfg)
+        anahtar = (os.path.abspath(yol), os.path.getsize(yol), os.path.getmtime(yol), bas, sure)
+        if getattr(self, "_renk_onbellek", (None,))[0] != anahtar:
+            self._thread_safe_log("🎨 Videonun renk kayması ölçülüyor...")
+            en, boy, adet, kareler = 64, 48, 16, []
+            for i in range(adet):
+                if self.stop_requested and not onizleme:
+                    return {}
+                try:
+                    sonuc = subprocess.run(
+                        [FFMPEG_BIN, "-v", "error", "-ss", f"{bas + sure * (i + 0.5) / adet:.3f}",
+                         "-i", yol, "-map", "0:V:0", "-frames:v", "1", "-vf",
+                         f"scale={en}:{boy}:flags=area,format=rgb24", "-f", "rawvideo", "-"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, timeout=60, creationflags=PENCERESIZ)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if len(sonuc.stdout) == en * boy * 3:
+                    kareler.append(sonuc.stdout)
+            self._renk_onbellek = (anahtar, renk_sapmasi(kareler))
+        return {"renk_kazanci": renk_kazanclari(self._renk_onbellek[1], guc),
+                "matris": v.get("color_space")}
+
     def get_video_pix_fmt(self, filepath):
         """Kaynak videonun piksel formatini dondurur (bulunamazsa '')."""
         return self._ilk_akis(filepath, "video").get("pix_fmt", "")
@@ -5403,6 +5591,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         etiket_codec = "VP9" if cfg["is_vp9"] else cfg["codec_v"].split('_')[0].upper()
         etiket_scale = cfg["scale"] if cfg["scale"] != "Orijinal" else "Orijinal"
         etiket_bwdif = "_Deint" if cfg["use_bwdif"] else ""
+        if restorasyon_acik(cfg) and not cfg.get("tam_gpu"):
+            etiket_bwdif += "_Restore"
         # CQ etiketi olmadan ayni videoyu iki farkli kaliteyle denemek ayni
         # dosya adina yaziyor ve gereksiz "uzerine yaz?" sorusu cikiyordu.
         etiket_cq = f"_CQ{cfg['cq_val']}" if cfg.get("name_with_cq") else ""
@@ -5704,6 +5894,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             "trim_start": self.trim_start.get(),
             "trim_end": self.trim_end.get(),
             "color_preset": self.color_preset.get(),
+            "temizlik": self.temizlik.get(),
+            "oto_renk": self.oto_renk.get(),
             "brightness": self.val_brightness.get(),
             "contrast": self.val_contrast.get(),
             "saturation": self.val_saturation.get(),
@@ -6239,7 +6431,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         # veri olarak alir ve kendisi hicbir olcum yapmaz (saf fonksiyon).
         is_remux = cfg.get("is_remux", False)
         kaynak_pix = "" if is_remux else self.get_video_pix_fmt(input_file)
-        cuda_frames = self.can_use_cuda_frames(input_file) if cfg["is_pure_cuda"] else False
+        cuda_frames = (self.can_use_cuda_frames(input_file)
+                       if cfg["is_pure_cuda"] and not restorasyon_acik(cfg) else False)
 
         # 12-bit + renk filtresi: NVDEC kareyi cozebiliyor ama RAM'e
         # indirilemiyor. Isi patlatmak yerine filtreleri CPU'ya aliyoruz.
@@ -6281,6 +6474,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             # devreye giren yedek bitrate de kaynagi asmamali.
             "audio_bitrate": (None if is_remux
                               else self.get_audio_bitrate(input_file)),
+            **self._renk_olcumu(cfg),
         }
 
         if cfg.get("cq_ara"):

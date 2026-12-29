@@ -2236,3 +2236,91 @@ def test_onceki_ciktilar_cq_bilinmeden_taninir(tmp_path):
     c = _oto_is(tmp_path)
     c.update(cq_ara=False, cq_val="77", output_file=str(tmp_path / "film [1]_AV1_Orijinal_CQ138.mkv"))
     assert u._mevcut_ciktilar(c) == [c["output_file"]]
+
+
+# ---------------------------------------------------------------- restorasyon
+MAVI = (1.24, 0.98, 0.74)
+
+
+def _kare(r, g, b, n=100):
+    return bytes((r, g, b)) * n
+
+
+def test_restorasyon_kapaliyken_zincir_degismez():
+    kapali = amd_cfg(temizlik=nv.KAPALI, oto_renk=nv.KAPALI, scale="720p")
+    assert (nv.build_command(kapali, probes(renk_kazanci=MAVI))
+            == nv.build_command(amd_cfg(scale="720p"), probes()))
+
+
+def test_temizlik_olceklemeden_once_keskinlik_sonda():
+    vf = vf_of(nv.build_command(amd_cfg(temizlik="Orta", scale="720p"), probes())[0])
+    assert vf.index("deblock") < vf.index("hqdn3d") < vf.index("scale=") < vf.index("cas=")
+    assert "cas" not in vf_of(nv.build_command(amd_cfg(temizlik="Hafif"), probes())[0])
+
+
+@pytest.mark.parametrize("ek,matris", [
+    (dict(matris="smpte170m"), "smpte170m"), (dict(matris="bt709"), "bt709"),
+    (dict(matris=None), "bt709"), (dict(matris="smpte170m", renk_etiketsiz=True), "bt709"),
+])
+def test_oto_renk_gidis_donus_ayni_matris(ek, matris):
+    vf = vf_of(nv.build_command(amd_cfg(oto_renk="Normal", ten_bit=False),
+                                probes(renk_kazanci=MAVI, **ek))[0])
+    assert f"in_color_matrix={matris}," in vf and f"out_color_matrix={matris}:out_range=tv" in vf
+    assert "format=gbrp," in vf
+    vf = vf_of(nv.build_command(amd_cfg(oto_renk="Normal", ten_bit=True),
+                                probes(renk_kazanci=MAVI, tam_aralik=True, **ek))[0])
+    assert "gbrp10le" in vf and "out_range=pc" in vf
+
+
+def test_oto_renk_olcum_yoksa_soylenir():
+    cmd, notlar = nv.build_command(amd_cfg(oto_renk="Normal"), probes(renk_kazanci=None))
+    assert "curves" not in " ".join(cmd) and any("ölçülmedi" in n for n in notlar)
+    assert any("HDR" in n for n in nv.build_command(amd_cfg(oto_renk="Normal"), probes(hdr=True))[1])
+
+
+def test_renk_sapmasi_kenari_patlagi_ve_jenerigi_saymaz():
+    sahne = _kare(70, 100, 150) + _kare(0, 0, 0, 80) + _kare(255, 255, 255, 40)
+    r, b = nv.renk_sapmasi([sahne] * 5 + [_kare(220, 20, 200)] * 2 + [_kare(0, 0, 0)])
+    assert (round(r, 2), round(b, 2)) == (0.7, 1.5)
+    assert nv.renk_sapmasi([_kare(0, 0, 0)]) is None and nv.renk_sapmasi([]) is None
+
+
+def test_renk_kazanci_parlakligi_korur_ve_notru_ellemez():
+    r, g, b = nv.renk_kazanclari((0.7, 1.5), 0.75)
+    assert r > 1 > b
+    once = 0.299 * 0.7 + 0.587 + 0.114 * 1.5
+    assert abs(0.299 * 0.7 * r + 0.587 * g + 0.114 * 1.5 * b - once) < 1e-3
+    hafif = nv.renk_kazanclari((0.7, 1.5), 0.5)
+    assert 1 < hafif[0] < r
+    assert nv.renk_kazanclari((0.99, 1.01), 0.75) is None
+    assert nv.renk_kazanclari(None, 0.75) is None
+
+
+@pytest.mark.parametrize("g", [0.4, 0.5, 0.74, 0.98, 1.0, 1.02, 1.24, 1.6, 2.0, 2.6])
+def test_kazanc_egrisi_artan_ve_golgede_dogrusal(g):
+    n = [tuple(map(float, x.split("/"))) for x in nv._kazanc_egrisi(g).split()]
+    assert n[0] == (0, 0) and n[-1][0] == 1 and n[-1][1] <= 1
+    assert all(a[0] < b[0] and a[1] <= b[1] for a, b in zip(n, n[1:]))
+    assert abs(n[1][1] - n[1][0] * g) < 1e-3
+
+
+def test_restorasyon_onizleme_ve_cq_aramasi():
+    c = amd_cfg(temizlik="Orta", oto_renk="Normal")
+    p = probes(renk_kazanci=MAVI, matris="bt709")
+    cmd = nv.build_preview_command(c, p, "x.png", 10.0)
+    assert cmd[cmd.index("-ss") + 1] == "9.500" and cmd[cmd.index("-frames:v") - 1] == "0.5"
+    assert "curves" in " ".join(nv.build_cq_ref_command(c, p, 1, 2, "r.mkv"))
+    # Referans zaten temizlendi; deneme kodlamasi ikinci kez temizlememeli.
+    deneme = " ".join(nv.build_cq_encode_command(c, p, "r.mkv", 90, "o.mkv"))
+    assert "hqdn3d" not in deneme and "curves" not in deneme
+    assert nv.goruntu_degisiyor_mu(dict(c, use_bwdif=False))
+
+
+def test_restorasyon_tamgpu_atlanir_ada_yazilmaz():
+    c = tamgpu_cfg(temizlik="Orta", oto_renk="Normal")
+    vf, notlar = nv.build_filters(c, probes())
+    assert "hqdn3d" not in ",".join(vf) and any("temizlik" in n for n in notlar)
+    yol = nv.FFmpegStudioPro._build_output_path
+    assert "_Restore" not in yol(None, c)
+    assert "_Restore" in yol(None, amd_cfg(temizlik="Hafif"))
+    assert "_Restore" not in yol(None, amd_cfg())
