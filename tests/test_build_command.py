@@ -2324,3 +2324,74 @@ def test_restorasyon_tamgpu_atlanir_ada_yazilmaz():
     assert "_Restore" not in yol(None, c)
     assert "_Restore" in yol(None, amd_cfg(temizlik="Hafif"))
     assert "_Restore" not in yol(None, amd_cfg())
+
+
+# ---------------------------------------------------------------- ffmpeg'i bulma
+def _bos_exe(yol):
+    yol.parent.mkdir(parents=True, exist_ok=True)
+    yol.write_bytes(b"")
+    return str(yol)
+
+
+@pytest.fixture
+def ffmpegsiz(monkeypatch, tmp_path):
+    """Hicbir yerde FFmpeg bulunmayan bir Windows makinesi."""
+    if os.name != "nt":
+        pytest.skip("Windows kurulum yollari")
+    monkeypatch.setattr(nv, "__file__", str(tmp_path / "uygulama" / "VidForge.py"))
+    monkeypatch.setattr(nv.shutil, "which", lambda ad: None)
+    for d in ("ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA", "USERPROFILE"):
+        monkeypatch.setenv(d, str(tmp_path / d))
+    gercek = os.path.isfile
+    monkeypatch.setattr(nv.os.path, "isfile",
+                        lambda y: str(y).startswith(str(tmp_path)) and gercek(y))
+    return tmp_path
+
+
+def test_scoop_baslaticisi_asil_ffmpege_cevrilir(ffmpegsiz, monkeypatch):
+    asil = _bos_exe(ffmpegsiz / "apps" / "ffmpeg" / "current" / "bin" / "ffmpeg.exe")
+    shim = _bos_exe(ffmpegsiz / "shims" / "ffmpeg.exe")
+    monkeypatch.setattr(nv.shutil, "which", lambda ad: shim)
+    assert nv.find_tool("ffmpeg") == shim             # .shim yoksa oldugu gibi
+    (ffmpegsiz / "shims" / "ffmpeg.shim").write_text(f'path = "{asil}"\n', encoding="utf-8")
+    assert nv.find_tool("ffmpeg") == asil
+    assert nv.find_tool("ffmpeg", str(ffmpegsiz / "shims")) == asil
+    os.remove(asil)                                   # kaldirilmis paket
+    assert nv.find_tool("ffmpeg") == shim
+
+
+def test_chocolatey_baslaticisi_asil_ffmpege_cevrilir(ffmpegsiz):
+    _bos_exe(ffmpegsiz / "ProgramData" / "chocolatey" / "bin" / "ffmpeg.exe")
+    asil = _bos_exe(ffmpegsiz / "ProgramData" / "chocolatey" / "lib" / "ffmpeg" / "tools"
+                    / "ffmpeg" / "bin" / "ffmpeg.exe")
+    assert nv.find_tool("ffmpeg") == asil
+
+
+def test_winget_kurulumu_path_yenilenmeden_bulunur(ffmpegsiz):
+    assert nv.find_tool("ffmpeg") == "ffmpeg"         # hic yok
+    kok = (ffmpegsiz / "LOCALAPPDATA" / "Microsoft" / "WinGet" / "Packages"
+           / "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe")
+    eski = _bos_exe(kok / "ffmpeg-9.0-full_build" / "bin" / "ffmpeg.exe")
+    os.utime(kok / "ffmpeg-9.0-full_build", (1, 1))
+    yeni = _bos_exe(kok / "ffmpeg-9.1-full_build" / "bin" / "ffmpeg.exe")
+    assert nv.find_tool("ffmpeg") == yeni != eski
+
+
+def _oneri(monkeypatch, cevap, winget="winget.exe"):
+    izler = []
+    monkeypatch.setattr(nv.shutil, "which", lambda ad: winget)
+    monkeypatch.setattr(nv.messagebox, "askyesnocancel",
+                        lambda b, m: (izler.append(m), cevap)[1])
+    monkeypatch.setattr(nv.webbrowser, "open", lambda u: izler.append(u))
+    u = SimpleNamespace(select_ffmpeg_dir=lambda: izler.append("klasor"),
+                        _ffmpeg_kur=lambda w: izler.append("kur " + w))
+    nv.FFmpegStudioPro._ffmpeg_oner(u)
+    return izler
+
+
+def test_ffmpeg_yoksa_indirme_onerilir_sormadan_kurulmaz(monkeypatch):
+    metin, sonuc = _oneri(monkeypatch, True)
+    assert sonuc == "kur winget.exe" and "GPL" in metin
+    assert _oneri(monkeypatch, False)[1:] == ["klasor"]
+    assert len(_oneri(monkeypatch, None)) == 1
+    assert _oneri(monkeypatch, True, winget=None)[1:] == [nv.FFMPEG_INDIRME_SAYFASI]

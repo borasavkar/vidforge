@@ -19,10 +19,10 @@
 #   True  -> klasor cikti  (TASINABILIR dagitim icin onerilen)
 #   False -> tek dosya exe (her acilista icerigi temp'e acar)
 #
-# FFmpeg'i pakete dahil etmek icin: proje klasorunde "ffmpeg" adinda bir
-# klasor olusturup icine ffmpeg.exe ve ffprobe.exe koyun. Spec ONCE bu
-# klasore bakar, yoksa scoop kurulumunu paketler; uygulama calisirken kendi
-# yanindakini kullanir.
+# FFmpeg pakete GIRMEZ: program bilgisayardaki FFmpeg'i kullanir, yoksa
+# indirmeyi onerir. Yine de pakete koymak icin proje klasorunde "ffmpeg"
+# adinda bir klasor olusturup icine ffmpeg.exe ve ffprobe.exe koyun;
+# uygulama o zaman once kendi yanindakini kullanir.
 #
 # ------------------------------------------------------------
 # Spec kullanmadan, dogrudan CLI ile (DIKKAT: .spec dosyasinin

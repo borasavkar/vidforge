@@ -14,24 +14,16 @@ from PyInstaller.utils.hooks import collect_all
 
 ONEDIR = True
 
-# Buradaki klasorde ffmpeg.exe/ffprobe.exe varsa cikti ile birlikte paketlenir;
-# boylece hedef makineye FFmpeg kurmak gerekmez.
+# FFmpeg normalde PAKETLENMEZ: iki exe 440 MB tutuyor ve surum derleme gununde
+# donup kaliyordu. Uygulama bilgisayardaki FFmpeg'i bulur, yoksa indirmeyi
+# onerir (bkz. find_tool / _ffmpeg_oner).
 #
-# Bos birakilirsa (ya da klasor yoksa) FFmpeg PAKETLENMEZ; uygulama calisirken
-# kendi yanina, PATH'e ve yaygin kurulum konumlarina bakar, bulamazsa kullanici
-# arayuzden klasoru gosterebilir (bkz. find_tool / select_ffmpeg_dir).
-#
-# NOT: scoop'un "current" klasoru bir junction'dir; FFmpeg'i guncelledigimde
-# pakete giren surum de degisir. Surumu sabitlemek istersen ikilileri sabit bir
-# klasore kopyalayip yolu oraya cevir.
-#
-# ONCELIK: proje klasorundeki "ffmpeg" klasoru (exe_Command.txt bunu anlatir).
-# Orada ffmpeg.exe yoksa scoop kurulumuna bakilir.
+# Internetsiz bir makineye tasinacak paket icin: proje klasorunde "ffmpeg"
+# klasoru acip ffmpeg.exe ile ffprobe.exe'yi koyun; o zaman pakete girer ve
+# uygulama ONCE yanindakini kullanir.
 FFMPEG_DIR = os.path.abspath('ffmpeg')
-if not os.path.isfile(os.path.join(FFMPEG_DIR, 'ffmpeg.exe')):
-    FFMPEG_DIR = os.path.join(os.environ.get('USERPROFILE', ''),
-                              'scoop', 'apps', 'ffmpeg', 'current', 'bin')
-print('spec: FFmpeg kaynagi -> %s' % FFMPEG_DIR)
+print('spec: FFmpeg pakete %s' % ('GIRIYOR -> ' + FFMPEG_DIR
+                                  if os.path.isdir(FFMPEG_DIR) else 'girmiyor'))
 
 # modeller/: konusma gurultusu temizleme modeli (RNNoise, bkz. RNN_MODEL).
 # Paketlenmezse salter calisir ama temizleme atlanir ve logda uyari cikar.

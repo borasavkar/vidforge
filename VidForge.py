@@ -11,11 +11,13 @@ try:
     import winsound
 except ImportError:            # Windows disi
     winsound = None
+import glob
 import time
 import shutil
 import json
 import re
 import tempfile
+import webbrowser
 
 # Alt surecler pencere acmasin. 14 ayri yerde tekrar ediliyordu; tek
 # yerde durunca hem okunakli hem de yeni cagrilarda unutulmuyor.
@@ -31,7 +33,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.9.0"
+SURUM = "2.10.0"
 
 
 def surum_metni():
@@ -116,6 +118,29 @@ def dosyayi_ac(yol):
         return str(e)
 
 
+def gercek_arac_yolu(yol):
+    """
+    Paket yoneticisinin "shim" exe'sini asil programa cevirir.
+
+    scoop ve chocolatey PATH'e kucuk bir baslatici koyar; asil ffmpeg onun
+    ALT SURECI olarak calisir. Baslaticiyi calistirirsak Duraklat ve zorla
+    durdurma asil ffmpeg'e degil baslaticiya islerdi.
+    """
+    kok, ad = os.path.split(yol)
+    try:
+        with open(os.path.splitext(yol)[0] + ".shim", encoding="utf-8-sig") as f:
+            m = re.search(r'^\s*path\s*=\s*"?([^"\r\n]+)', f.read(), re.M)
+        if m and os.path.isfile(m.group(1).strip()):
+            return m.group(1).strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    if os.path.normcase(kok).endswith(os.path.normcase(os.path.join("chocolatey", "bin"))):
+        for aday in glob.glob(os.path.join(glob.escape(os.path.dirname(kok)), "lib",
+                                           "ffmpeg*", "tools", "**", ad), recursive=True):
+            return aday
+    return yol
+
+
 def find_tool(name, tercih_dizin=None):
     """
     ffmpeg/ffprobe konumunu bulur.
@@ -136,7 +161,7 @@ def find_tool(name, tercih_dizin=None):
         for alt in altlar:
             aday = os.path.join(kok, alt, exe)
             if os.path.isfile(aday):
-                return aday
+                return gercek_arac_yolu(aday)
         return None
 
     # 1) kullanicinin gosterdigi klasor
@@ -160,7 +185,7 @@ def find_tool(name, tercih_dizin=None):
     # 3) PATH
     yol = shutil.which(name)
     if yol:
-        return yol
+        return gercek_arac_yolu(yol)
 
     # 4) yaygin kurulum konumlari
     for kok in common_tool_dirs():
@@ -185,7 +210,15 @@ def common_tool_dirs():
                 os.path.join(kok, "scoop", "apps", "ffmpeg", "current"),
                 os.path.join(kok, "chocolatey", "bin"),
                 os.path.join(kok, "Microsoft", "WinGet", "Links"),
+                os.path.join(kok, "WinGet", "Links"),
             ]
+            # winget kurulumu PATH'i degistirir ama ACIK olan program bunu
+            # gormez; paketin kendi klasorune de bakilir (en yenisi once).
+            for paket in (os.path.join("Microsoft", "WinGet"), "WinGet"):
+                yollar += sorted(
+                    glob.glob(os.path.join(glob.escape(kok), paket, "Packages",
+                                           "Gyan.FFmpeg*", "ffmpeg-*")),
+                    key=os.path.getmtime, reverse=True)
         yollar += [r"C:\ffmpeg", r"C:\Program Files\ffmpeg"]
     else:
         yollar += ["/usr/bin", "/usr/local/bin", "/opt/ffmpeg",
@@ -209,6 +242,29 @@ def tools_usable(ffmpeg_bin, ffprobe_bin):
         except Exception:
             return False
     return True
+
+
+def ffmpeg_surumu(ffmpeg_bin):
+    """Surum metni ("9.1-full_build-..."); okunamazsa bos."""
+    try:
+        sonuc = subprocess.run([ffmpeg_bin, "-version"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, errors="replace",
+                               timeout=20, creationflags=PENCERESIZ)
+        m = re.match(r"ffmpeg version (\S+)", sonuc.stdout)
+        return m.group(1) if m else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# FFmpeg pakete KONMAZ (iki exe 440 MB ve surumu derleme gununde donuyordu);
+# bilgisayardaki kullanilir. Yoksa winget ile kurulur: indirme adresini ve
+# dosya ozetini winget dogrular, guncellemesi de oradan gelir.
+FFMPEG_INDIRME_SAYFASI = "https://www.gyan.dev/ffmpeg/builds/"
+
+
+def winget_kur_komutu(winget):
+    return [winget, "install", "--id", "Gyan.FFmpeg", "--exact", "--source", "winget",
+            "--accept-package-agreements", "--accept-source-agreements"]
 
 
 def encoder_calisiyor_mu(encoder, ffmpeg_bin=None):
@@ -2807,7 +2863,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                                                          pady=(0, 10), sticky="w")
         self.btn_ffmpeg = ctk.CTkButton(inner_files, text="⚙️ FFmpeg Yolu", width=170,
                                         fg_color="#555555", hover_color="#444444",
-                                        command=self.select_ffmpeg_dir)
+                                        command=self.ffmpeg_dugmesi)
         self.btn_ffmpeg.grid(row=1, column=3, columnspan=2, padx=(5, 15), pady=(0, 10), sticky="e")
 
         # (Sürükle-bırak kurulumu log kutusu oluştuktan sonra yapılır - __init__ sonu)
@@ -5011,8 +5067,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         if not self.ffmpeg_hazir:
             messagebox.showerror(
                 "FFmpeg Yok",
-                "FFmpeg bulunamadı. Önce '⚙️ FFmpeg Yolu' düğmesiyle "
-                "ffmpeg.exe ve ffprobe.exe'nin bulunduğu klasörü gösterin.")
+                "FFmpeg bulunamadı. '⚙️ FFmpeg Yolu' düğmesine basın; "
+                "oradan indirebilir ya da klasörünü gösterebilirsiniz.")
             return
         if not self.video_path.get():
             messagebox.showerror("Hata", "Önce bir video seçin!")
@@ -5127,14 +5183,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return
         tamam, yol = self.apply_ffmpeg_dir(klasor)
         if tamam:
-            self.log(f"✅ FFmpeg ayarlandı: {yol}")
-            # Acilista FFmpeg yoksa donanim taramasi atlanmisti: hem NVIDIA
-            # hem AMD sekmeleri acik kaliyordu. Tarama bir kez yapilir;
-            # sekmeler zaten ayiklandiysa tekrar edilmez.
-            if not self.donanim:
-                self.donanimi_uygula()
-            messagebox.showinfo("FFmpeg Hazır", f"FFmpeg başarıyla ayarlandı:\n{yol}")
-            self.save_settings()
+            self._ffmpeg_hazir_oldu(yol)
         else:
             messagebox.showerror(
                 "Geçersiz Klasör",
@@ -5144,28 +5193,94 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 "dosyaları olmalı."
             )
 
+    def _ffmpeg_hazir_oldu(self, yol):
+        """Program acikken bulunan FFmpeg'i devreye alir."""
+        self.log(f"✅ FFmpeg ayarlandı: {yol}")
+        # Acilista FFmpeg yoksa donanim taramasi atlanmisti: hem NVIDIA
+        # hem AMD sekmeleri acik kaliyordu. Tarama bir kez yapilir;
+        # sekmeler zaten ayiklandiysa tekrar edilmez.
+        if not self.donanim:
+            self.donanimi_uygula()
+        messagebox.showinfo("FFmpeg Hazır", f"FFmpeg başarıyla ayarlandı:\n{yol}")
+        self.save_settings()
+
+    def ffmpeg_dugmesi(self):
+        """'FFmpeg Yolu' dugmesi: FFmpeg varsa klasor secimi, yoksa kurma onerisi."""
+        if self.ffmpeg_hazir:
+            self.select_ffmpeg_dir()
+        else:
+            self._ffmpeg_oner()
+
+    def _ffmpeg_oner(self):
+        """FFmpeg yokken indirme ya da klasor gosterme secenegi sunar."""
+        if getattr(self, "_ffmpeg_kuruluyor", False):
+            messagebox.showinfo("FFmpeg İndiriliyor",
+                                "FFmpeg şu an indiriliyor; açılan siyah pencereden izleyebilirsiniz.")
+            return
+        winget = shutil.which("winget")
+        cevap = messagebox.askyesnocancel(
+            "FFmpeg Bulunamadı",
+            "VidForge'un çalışması için FFmpeg gerekir; bu bilgisayarda bulunamadı.\n\n"
+            + ("Evet: FFmpeg'i şimdi indirip kurar. Windows'un paket yöneticisi "
+               "(winget) kullanılır; devam ederseniz FFmpeg'in lisansını (GPL-3.0) "
+               "ve winget koşullarını kabul etmiş olursunuz.\n\n" if winget else
+               "Evet: İndirme sayfasını açar. İndirdiğiniz arşivi bir klasöre çıkarıp "
+               "'⚙️ FFmpeg Yolu' düğmesiyle o klasörü gösterin.\n\n")
+            + "Hayır: FFmpeg zaten varsa klasörünü gösterirsiniz.\n\n"
+              "İptal: Şimdilik geçer.")
+        if cevap is None:
+            return
+        if not cevap:
+            self.select_ffmpeg_dir()
+        elif winget:
+            self._ffmpeg_kur(winget)
+        else:
+            webbrowser.open(FFMPEG_INDIRME_SAYFASI)
+
+    def _ffmpeg_kur(self, winget):
+        """winget'i kendi penceresinde calistirir; ilerlemeyi orasi gosterir."""
+        self._ffmpeg_kuruluyor = True
+        self.log("⬇️ FFmpeg indiriliyor... (açılan pencereyi kapatmayın)")
+
+        def _worker():
+            try:
+                kod = subprocess.run(
+                    winget_kur_komutu(winget),
+                    creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0)).returncode
+            except OSError as e:
+                kod = str(e)
+            self.after(0, _bitti, kod)
+
+        def _bitti(kod):
+            self._ffmpeg_kuruluyor = False
+            # Cikis koduna degil SONUCA bakilir: paket zaten kuruluysa winget
+            # hata koduyla cikiyor ama ffmpeg kullanilabilir durumda.
+            tamam, yol = self.apply_ffmpeg_dir("")
+            if tamam:
+                self._ffmpeg_hazir_oldu(yol)
+                return
+            self.log(f"❌ FFmpeg kurulamadı (winget kodu: {kod}).")
+            if messagebox.askyesno(
+                    "FFmpeg Kurulamadı",
+                    "FFmpeg otomatik kurulamadı. İnternet bağlantınızı denetleyip "
+                    "'⚙️ FFmpeg Yolu' düğmesiyle yeniden deneyebilirsiniz.\n\n"
+                    "Elle indirmek için indirme sayfası açılsın mı?"):
+                webbrowser.open(FFMPEG_INDIRME_SAYFASI)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def check_ffmpeg(self):
         """
-        Acilista FFmpeg durumunu belirler. Bulunamazsa kullaniciya dogrudan
-        klasor secme secenegi sunulur (hata verip birakmak yerine).
+        Acilista FFmpeg durumunu belirler. Bulunamazsa kullaniciya indirme
+        ya da klasor gosterme secenegi sunulur (hata verip birakmak yerine).
         """
         self.ffmpeg_hazir = tools_usable(FFMPEG_BIN, FFPROBE_BIN)
         if self.ffmpeg_hazir:
-            self.log(f"🔧 FFmpeg: {FFMPEG_BIN}")
+            self.log(f"🔧 FFmpeg {ffmpeg_surumu(FFMPEG_BIN)}: {FFMPEG_BIN}")
             return
 
         self.log("❌ FFmpeg bulunamadı.")
-        cevap = messagebox.askyesno(
-            "FFmpeg Bulunamadı",
-            "Bu program çalışmak için FFmpeg ve FFprobe'a ihtiyaç duyar.\n"
-            "Sistemde otomatik olarak bulunamadı.\n\n"
-            "FFmpeg zaten bilgisayarınızda kuruluysa klasörünü şimdi "
-            "göstermek ister misiniz?\n\n"
-            "(Hayır derseniz: ffmpeg dosyalarını bu programın yanına kopyalayın "
-            "veya https://ffmpeg.org/download.html adresinden kurun.)"
-        )
-        if cevap:
-            self.select_ffmpeg_dir()
+        self._ffmpeg_oner()
 
     # =======================================================
     # DONANIMA GÖRE SEKME GÖRÜNÜRLÜĞÜ
@@ -6082,8 +6197,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
         """cfg ile ilgili sorunu (baslik, metin) olarak dondurur; yoksa None."""
         if not self.ffmpeg_hazir:
             return ("FFmpeg Yok",
-                    "FFmpeg bulunamadı. Önce '⚙️ FFmpeg Yolu' düğmesiyle "
-                    "ffmpeg.exe ve ffprobe.exe'nin bulunduğu klasörü gösterin.")
+                    "FFmpeg bulunamadı. '⚙️ FFmpeg Yolu' düğmesine basın; "
+                    "oradan indirebilir ya da klasörünü gösterebilirsiniz.")
         if cfg.get("is_join"):
             return self._join_sorunu(cfg)
         if not os.path.isfile(cfg["input_file"]):
