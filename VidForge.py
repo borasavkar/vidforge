@@ -31,7 +31,7 @@ from collections import deque
 # Zaman damgasi exe'nin kendi dosya tarihinden okunur; boylece surum
 # numarasini artirmayi unutsam bile hangi derlemenin calistigi kesin
 # anlasilir - bu, "yeni exe'yi mi calistiriyorum?" sorusunu bitirir.
-SURUM = "2.6.1"
+SURUM = "2.6.2"
 
 
 def surum_metni():
@@ -1874,7 +1874,7 @@ def build_remux_command(cfg, probes):
 # KAYIPSIZ kaydedilir; is icin secilen kodlayici ve ayarlarla farkli CQ'larda
 # kodlanip VMAF ile karsilastirilir. HER ornegin ortalamasi hedefi tutmali:
 # genel ortalama, bozulan zor bir sahneyi kolay sahnelerin arkasina saklar.
-CQ_ARA_ETIKET = "Oto"        # is bitene kadar CQ yerine gorunen deger
+CQ_ARA_ETIKET = "Oto"        # olcum bitene kadar CQ yerine duran deger
 CQ_ARA_HEDEF_VMAF = 96.0     # CQ_RANGES alt uclariyla ayni temel
 CQ_ARA_ORNEK_SN = 2.0
 
@@ -4124,9 +4124,12 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                     os.path.basename(job["sub_file"])[:20], job["container"]))
                 continue
             etiket = "VP9" if job["is_vp9"] else job["codec_v"].split("_")[0].upper()
-            self.txt_queue.insert(tk.END, "%2d. %-38s  %s %s CQ%s -> %s\n" % (
+            cq = "CQ" + job["cq_val"]
+            if job["cq_val"] == CQ_ARA_ETIKET:
+                cq = "(CQ ölçülecek)"
+            self.txt_queue.insert(tk.END, "%2d. %-38s  %s %s %s -> %s\n" % (
                 i, os.path.basename(job["input_file"])[:38], etiket,
-                job["scale"], job["cq_val"], job["container"]))
+                job["scale"], cq, job["container"]))
         self.txt_queue.configure(state="disabled")
         if self.job_queue:
             self.lbl_queue.configure(
@@ -4162,7 +4165,9 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return
         self.job_queue.append(job)
         self._refresh_queue_view()
-        self.log(f"➕ Kuyruğa eklendi ({len(self.job_queue)}): {os.path.basename(job['output_file'])}")
+        # Olculecek iste cikti adi henuz belli degil; kaynagin adi yazilir.
+        ad = job["input_file"] if job.get("cq_ara") else job["output_file"]
+        self.log(f"➕ Kuyruğa eklendi ({len(self.job_queue)}): {os.path.basename(ad)}")
         self._calisirken_eklendi_notu()
 
     def _kuyruktaki_ciktilar(self):
@@ -4381,7 +4386,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 continue
             dolu_ciktilar.add(cikti)
             ciktilar.add(cikti)
-            if os.path.exists(cfg["output_file"]):
+            onceki_cikti = self._mevcut_ciktilar(cfg)
+            ciktilar.update(os.path.normcase(os.path.abspath(y)) for y in onceki_cikti)
+            if onceki_cikti:
+                cfg["onayli_ciktilar"] = onceki_cikti    # soru asagida soruluyor
                 mevcut_olanlar.append(cfg)
             isler.append(cfg)
 
@@ -4415,9 +4423,10 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             cevap = messagebox.askyesnocancel(
                 "Bazı Çıktılar Zaten Var",
                 f"{len(mevcut_olanlar)} videonun çıktısı zaten mevcut.\n\n"
-                "Evet: üzerine yazılsın\n"
-                "Hayır: bu dosyalar atlansın\n"
-                "İptal: hiçbir şey eklenmesin")
+                + ("Evet: yeniden dönüştürülsün (aynı CQ bulunursa üzerine yazılır)\n"
+                   if mevcut_olanlar[0].get("cq_ara") else "Evet: üzerine yazılsın\n")
+                + "Hayır: bu dosyalar atlansın\n"
+                  "İptal: hiçbir şey eklenmesin")
             if cevap is None:
                 self.log("⚠️ Kuyruğa ekleme iptal edildi.")
                 return 0
@@ -5023,6 +5032,46 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             f"{isim}_{etiket_codec}_{etiket_scale}{etiket_bwdif}{etiket_cq}{etiket_trim}.{cfg['container']}"
         )
 
+    def _mevcut_ciktilar(self, cfg):
+        """
+        Bu isin diskte duran onceki ciktilari. CQ olculecekse son ad henuz
+        bilinmez: ayni adin HERHANGI bir CQ ile yazilmis hali sayilir. Yoksa
+        klasor ikinci kez eklenince hem hepsi yeniden donusturulur hem de
+        ciktilar girdi sanilirdi.
+        """
+        if not (cfg.get("cq_ara") and cfg.get("name_with_cq")):
+            return [cfg["output_file"]] if os.path.exists(cfg["output_file"]) else []
+        klasor, ad = os.path.split(self._build_output_path(dict(cfg, cq_val="\0")))
+        govde, uzanti = os.path.splitext(ad)
+        bas, son, uzanti = map(re.escape, (*govde.split("\0"), uzanti))
+        kalip = re.compile(rf"{bas}(\d+|{CQ_ARA_ETIKET}){son}( \(\d+\))?{uzanti}", re.I)
+        try:
+            return [os.path.join(klasor, x) for x in sorted(os.listdir(klasor or "."))
+                    if kalip.fullmatch(x)]
+        except OSError:
+            return []
+
+    def _cq_yi_uygula(self, cfg, cq):
+        """
+        WORKER THREAD. Olculen CQ'yu ise ve cikti adina yazar. Isler YERINDE
+        degisir: kuyruk isi kimligiyle dusuruyor, hata dokumu ve bitis mesaji
+        da gercek degeri gostermeli.
+        """
+        cfg["cq_val"] = str(cq)
+        yol = self._build_output_path(cfg)
+        # Kullanicinin onaylamadigi bir dosyanin uzerine yazilmaz: ad ancak
+        # simdi belli oldu ve kuyrugun ortasinda soru sormak isi bekletirdi.
+        onayli = {os.path.normcase(os.path.abspath(y))
+                  for y in cfg.get("onayli_ciktilar", ())}
+        govde, uzanti = os.path.splitext(yol)
+        sira = 2
+        while os.path.exists(yol) and os.path.normcase(os.path.abspath(yol)) not in onayli:
+            yol = f"{govde} ({sira}){uzanti}"
+            sira += 1
+        # Durdurulup yeniden baslatilan is kendi yarim ciktisinin ustune yazsin.
+        cfg["onayli_ciktilar"] = [*cfg.get("onayli_ciktilar", ()), yol]
+        cfg["output_file"] = self.current_output_file = yol
+
     # =======================================================
     # AYAR KALICILIGI
     # =======================================================
@@ -5593,12 +5642,19 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             return None
         self._sub_kodlama_uyar(cfg)
 
-        if os.path.exists(cfg["output_file"]):
-            if not messagebox.askyesno(
-                    "Dosya Zaten Var",
-                    f"'{os.path.basename(cfg['output_file'])}' zaten mevcut.\n\nÜzerine yazmak istiyor musunuz?"):
+        mevcut = [] if cfg.get("is_join") else self._mevcut_ciktilar(cfg)
+        if cfg.get("cq_ara") and cfg.get("name_with_cq"):
+            soru = ("Bu video daha önce dönüştürülmüş:\n"
+                    + "\n".join(os.path.basename(y) for y in mevcut[:5])
+                    + "\n\nYeniden dönüştürülsün mü? Aynı CQ bulunursa üzerine yazılır.")
+        else:
+            soru = (f"'{os.path.basename(cfg['output_file'])}' zaten mevcut.\n\n"
+                    "Üzerine yazmak istiyor musunuz?")
+        if mevcut or os.path.exists(cfg["output_file"]):
+            if not messagebox.askyesno("Dosya Zaten Var", soru):
                 self.log("⚠️ İşlem iptal edildi (dosya üzerine yazma reddedildi).")
                 return None
+            cfg["onayli_ciktilar"] = mevcut
         return cfg
 
     def start_thread(self):
@@ -5845,9 +5901,8 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
             cq = self._cq_bul(cfg, probes, total_duration)
             if cq is None:
                 return None
-            # YERINDE degisir: kuyruk isi kimligiyle dusuruyor, hata dokumu ve
-            # bitis mesaji da gercek degeri gostermeli.
-            cfg["cq_val"] = str(cq)
+            self._cq_yi_uygula(cfg, cq)
+            self.after(0, self._refresh_queue_view)
 
         cmd, notes = build_command(cfg, probes)
         return cmd, notes, total_duration
@@ -6028,6 +6083,7 @@ class FFmpegStudioPro(ctk.CTk, _DndBase):
                 self._thread_safe_progress(0.0)
                 return
             cmd, notes, total_duration = hazir
+            output_file = cfg["output_file"]    # CQ olculduyse ad simdi kesinlesti
             for note in notes:
                 self._thread_safe_log(note)
 

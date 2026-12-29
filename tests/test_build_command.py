@@ -1685,7 +1685,8 @@ class _Kuyruk:
                 "_videolari_kuyruga_ekle", "_klasordeki_videolar",
                 "_alt_klasorde_video_var_mi", "_alt_klasor_sor",
                 "_eslesen_altyazi", "_pop_finished_job", "_join_sekmesinde",
-                "join_ekle", "join_tasi", "join_cikar", "_join_sorunu"):
+                "join_ekle", "join_tasi", "join_cikar", "_join_sorunu",
+                "_mevcut_ciktilar", "_build_output_path", "_cq_yi_uygula"):
         locals()[_ad] = getattr(nv.FFmpegStudioPro, _ad)
     del _ad
 
@@ -2084,3 +2085,46 @@ def test_tam_aralik_kaynak_tv_olarak_damgalanmaz(yap):
 def test_tam_aralik_tanima(akis, beklenen):
     u = SimpleNamespace(_ilk_akis=lambda yol, tur: akis)
     assert nv.FFmpegStudioPro.tam_aralik_mi(u, "x") is beklenen
+
+
+# ---------------------------------------------------------------- bulunan CQ dosya adinda
+def _oto_is(tmp_path, **kw):
+    c = amd_cfg(codec_v="av1_amf", cq_ara=True, cq_val=nv.CQ_ARA_ETIKET, name_with_cq=True,
+                input_file=str(tmp_path / "film [1].mp4"), **kw)
+    c["output_file"] = nv.FFmpegStudioPro._build_output_path(None, c)
+    return c
+
+
+def test_bulunan_cq_dosya_adina_yazilir(tmp_path):
+    u, c = _Kuyruk(), _oto_is(tmp_path)
+    u._cq_yi_uygula(c, 77)
+    assert os.path.basename(c["output_file"]) == "film [1]_AV1_Orijinal_CQ77.mkv"
+    assert c["cq_val"] == "77" and u.current_output_file == c["output_file"]
+
+
+def test_onaysiz_dosyanin_uzerine_yazilmaz(tmp_path):
+    _dosyalar(tmp_path, "film [1]_AV1_Orijinal_CQ77.mkv")
+    u, c = _Kuyruk(), _oto_is(tmp_path)
+    u._cq_yi_uygula(c, 77)
+    yeni = c["output_file"]
+    assert os.path.basename(yeni) == "film [1]_AV1_Orijinal_CQ77 (2).mkv"
+    # Durdurulup yeniden baslatilinca ayni (kendi) dosyasina yazar.
+    open(yeni, "w").close()
+    u._cq_yi_uygula(c, 77)
+    assert c["output_file"] == yeni
+    c = _oto_is(tmp_path)
+    c["onayli_ciktilar"] = u._mevcut_ciktilar(c)
+    u._cq_yi_uygula(c, 77)
+    assert os.path.basename(c["output_file"]) == "film [1]_AV1_Orijinal_CQ77.mkv"
+
+
+def test_onceki_ciktilar_cq_bilinmeden_taninir(tmp_path):
+    var = ["film [1]_AV1_Orijinal_CQ138.mkv", "film [1]_AV1_Orijinal_CQ77 (2).mkv",
+           "film [1]_AV1_Orijinal_CQOto.mkv"]
+    _dosyalar(tmp_path, *var, "film [1]_AV1_720p_CQ77.mkv", "film [1]_AV1_Orijinal_CQ77.mp4",
+              "film 1_AV1_Orijinal_CQ77.mkv", "film [1]_AV1_Orijinal_CQ77.mkv.bozuk")
+    u = _Kuyruk()
+    assert [os.path.basename(y) for y in u._mevcut_ciktilar(_oto_is(tmp_path))] == sorted(var)
+    c = _oto_is(tmp_path)
+    c.update(cq_ara=False, cq_val="77", output_file=str(tmp_path / "film [1]_AV1_Orijinal_CQ138.mkv"))
+    assert u._mevcut_ciktilar(c) == [c["output_file"]]
